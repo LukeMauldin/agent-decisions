@@ -1,0 +1,62 @@
+# agent-decisions
+
+`decide` is a command-line tool that lets local agents and skills ask typed questions of System One decision models (Google Gemini Decisions `gemini-decision-1`, Cloudflare Clef `clef`/`clef-flash`, TypeSafe Jev `jev-1.14.0`, and OpenAI Decisions `gpt-6-luna`) and run typed extraction/estimation with Cloudflare Clairic (`@cf/cloudflare/clairic`). It routes each call to the configured organization's provider and key, and reports answer probabilities or extracted fields without approving any action.
+
+`decide` is problem-agnostic. Question sets, evidence preparation, and calibration suites belong to the calling skill. See the [CLI contract](docs/interface-v2.md).
+
+## Usage
+
+Author native decision requests or extraction requests with the installed schema and examples (`decide schema` emits the decision-request schema; `decide example --type ...` covers `predicate`, `choice`, `score`, `extract`, and `compare`):
+
+```sh
+decide schema
+decide example --type predicate > request.json
+decide example --type extract > extract.json
+decide validate --request request.json --provider gemini
+decide validate --request extract.json --provider clairic
+decide capabilities --provider gemini
+decide capabilities --provider clairic
+```
+
+Decision requests require `schema_version: 2`; version-1 TOML sets still take a state-only body. Use `decide migrate --request OLD.json` to convert a legacy native packet.
+
+```sh
+decide eval --request REQUEST.json [--set-file SET.toml] [--bind PATH=FILE] [--org ORG] [--provider NAME] [--dry-run]
+decide eval-files --request TEMPLATE.json [--set-file SET.toml] --bind-field excerpt [--path-field source] [--root DIR --include '**/*.md'] [--org ORG] [--dry-run] [FILE ...]
+decide extract --request EXTRACT.json [--state-file FILE] [--org ORG] [--dry-run]
+decide set-info --set-file SET.toml
+decide route [--org ORG] [--provider NAME]
+decide feedback --id DECISION_ID --expected proceed
+```
+
+## Configuration and Environment
+
+Routing uses `--org`, then the working directory against each organization's configured `paths` in `~/.config/agent-decisions/config.toml` ([example](config.example.toml), mode `0600`). There is no silent `default_org` fallback: calls from unconfigured directories without `--org` return a routing refusal (exit 3). Google Gemini routes require `paid_tier = true` in config.
+
+Supported environment variables:
+
+- `DECIDE_CONFIG` — override the config file path (defaults to `~/.config/agent-decisions/config.toml`).
+- `DECIDE_STATE_DIR` — override the decision log and feedback directory (defaults to `~/.local/state/agent-decisions`).
+- `DECIDE_API_KEY_<ORG>_<PROVIDER>` — optional per-org/provider API key override (takes precedence over `key_file`; hyphens in `<ORG>` become underscores).
+
+## Calibration
+
+`decide compare --request STUDY.json` evaluates recorded binary judges, reviewer, and cascade results offline, separately by cohort. Missing review outcomes stay unknown.
+
+`scripts/calibrate.ts` (`check`, `run`, `report`, `sample`) and `scripts/retune.ts` take `--suite DIR`, a trusted directory whose `suite.ts` module follows [scripts/suite.ts](scripts/suite.ts).
+
+## Development
+
+Requires Bun (`mise.toml` pins the tested version). If you use `mise`, run `mise install` first:
+
+```sh
+bun install
+bun run check
+bun run build
+```
+
+Install the compiled binary into `INSTALL_DIR` (a directory, defaulting to `$HOME/.local/bin`, producing `$INSTALL_DIR/decide`; requires `zsh` and the pinned Bun version, and refuses installation unless typecheck and tests pass):
+
+```sh
+zsh scripts/install
+```

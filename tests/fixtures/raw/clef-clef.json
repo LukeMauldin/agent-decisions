@@ -1,0 +1,43 @@
+{
+  "result": {
+    "model": "clef",
+    "answers": {
+      "route": {
+        "type": "choice",
+        "choice": "billing",
+        "probabilities": {
+          "billing": 0.9893,
+          "scheduling": 0.0045,
+          "other": 0.0062
+        },
+        "confidence": 0.968
+      },
+      "severity": {
+        "type": "score",
+        "score": 1.8987,
+        "legend": {
+          "0": "low",
+          "1": "medium",
+          "2": "high"
+        },
+        "probabilities": {
+          "0": 0.0153,
+          "1": 0.0707,
+          "2": 0.914
+        },
+        "confidence": 0.761
+      },
+      "urgent": {
+        "type": "noul",
+        "noul": 0.9888
+      }
+    },
+    "usage": {
+      "input_tokens": 357,
+      "output_tokens": 0
+    }
+  },
+  "success": true,
+  "errors": [],
+  "messages": []
+}

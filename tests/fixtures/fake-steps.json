@@ -1,0 +1,34 @@
+{
+  "answered": {
+    "kind": "answers",
+    "model": "fake-1",
+    "usage": { "input_tokens": 412 },
+    "answers": {
+      "route": { "type": "choice", "choice": "billing", "probabilities": { "billing": 0.93, "other": 0.07 }, "confidence": 0.86 },
+      "urgent": { "type": "noul", "probability": 0.12 }
+    }
+  },
+  "malformed_probabilities": {
+    "kind": "answers",
+    "answers": {
+      "route": { "type": "choice", "choice": "billing", "probabilities": { "billing": 0.7, "other": 0.7 }, "confidence": null },
+      "urgent": { "type": "noul", "probability": 0.12 }
+    }
+  },
+  "missing_answer": {
+    "kind": "answers",
+    "answers": {
+      "route": { "type": "choice", "choice": "billing", "probabilities": { "billing": 1, "other": 0 }, "confidence": 1 }
+    }
+  },
+  "refusal": { "kind": "error", "category": "invalid_response", "message": "provider refused to answer" },
+  "rate_limited": { "kind": "error", "category": "unavailable", "message": "HTTP 429 Too Many Requests" },
+  "server_error": { "kind": "error", "category": "unavailable", "message": "HTTP 503 Service Unavailable" },
+  "connection_lost": {
+    "kind": "error",
+    "category": "unavailable",
+    "message": "connection closed after the request was sent",
+    "outcome_unknown": true
+  },
+  "hang": { "kind": "hang" }
+}

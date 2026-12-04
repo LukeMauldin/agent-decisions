@@ -1,0 +1,33 @@
+# Example for ~/.config/agent-decisions/config.toml (mode 0600).
+# Placeholders only: keep real account IDs, project IDs, and key paths out of Git.
+# Key files are read by `decide` alone and never printed.
+#
+# Routing requires --org or a matching working directory under an org's `paths`.
+# There is no silent default_org fallback.
+
+[orgs.work]
+default_provider = "clef"
+paths = ["~/projects/example-org"]
+
+[orgs.work.providers.clef]
+model = "clef"              # or "clef-flash" (Cloudflare Workers AI, Zero Data Retention)
+account_id = "<32-char-cloudflare-account-id>"
+key_file = "~/.config/agent-decisions/keys/work-cloudflare.key"
+
+[orgs.work.providers.clairic]
+model = "clairic"           # Cloudflare Clairic extraction/estimation (used via `decide extract`)
+account_id = "<32-char-cloudflare-account-id>"
+key_file = "~/.config/agent-decisions/keys/work-cloudflare.key"
+
+[orgs.work.providers.gemini]
+model = "gemini-decision-1" # Google Decisions API; paid_tier = true is required
+paid_tier = true
+key_file = "~/.config/agent-decisions/keys/work-gemini.key"
+
+[orgs.work.providers.jev]
+model = "jev-1.14.0"
+key_file = "~/.config/agent-decisions/keys/work-typesafe.key"
+
+[orgs.work.providers.openai]
+model = "gpt-6-luna"
+key_file = "~/.config/agent-decisions/keys/work-openai.key"

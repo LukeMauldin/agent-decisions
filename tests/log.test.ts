@@ -1,0 +1,116 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { canonicalJson, fileRecorder, pruneOld, ROTATE_BYTES, UNROUTED, type LogEntry } from "../src/log.ts";
+
+let dir: string;
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "decide-log-"));
+});
+
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true });
+});
+
+function entry(org: string | null, ts = "2026-10-08T12:00:00.000Z"): LogEntry {
+  return {
+    ts,
+    decision_id: "0199c4a2-5b1e-7c3d-8e4f-0123456789ab",
+    role: "primary",
+    org,
+    set: null,
+    provider: "fake",
+    model: "fake-1",
+    outcome: null,
+    shadow: false,
+    answers: {},
+    timing_ms: 5,
+    error_category: null,
+    outcome_unknown: false,
+    request_sha256: "a".repeat(64),
+    bindings: [],
+  };
+}
+
+function mode(path: string): number {
+  return statSync(path).mode & 0o777;
+}
+
+describe("canonicalJson", () => {
+  test("sorts keys at every level and drops undefined", () => {
+    expect(canonicalJson({ b: 1, a: { d: [3, { z: 1, y: 2 }], c: undefined } })).toBe(
+      '{"a":{"d":[3,{"y":2,"z":1}]},"b":1}',
+    );
+  });
+});
+
+describe("fileRecorder", () => {
+  test("appends one line per call in a private per-organization directory", async () => {
+    const recorder = fileRecorder(dir);
+    await recorder.log(entry("acme"));
+    await recorder.log(entry("acme"));
+    const file = join(dir, "acme", "decisions.jsonl");
+    const lines = readFileSync(file, "utf8").trim().split("\n");
+    expect(lines).toHaveLength(2);
+    expect(JSON.parse(lines[0] as string).org).toBe("acme");
+    expect(mode(dir)).toBe(0o700);
+    expect(mode(join(dir, "acme"))).toBe(0o700);
+    expect(mode(file)).toBe(0o600);
+  });
+
+  test("logs unrouted calls separately", async () => {
+    await fileRecorder(dir).log(entry(null));
+    expect(readdirSync(join(dir, UNROUTED))).toContain("decisions.jsonl");
+  });
+
+  test("rotates the log once it would exceed the size limit", async () => {
+    mkdirSync(join(dir, "beta"), { recursive: true, mode: 0o700 });
+    writeFileSync(join(dir, "beta", "decisions.jsonl"), "x".repeat(ROTATE_BYTES - 10));
+    await fileRecorder(dir).log(entry("beta"));
+    const names = readdirSync(join(dir, "beta")).sort();
+    expect(names).toEqual(["decisions-20261008T120000Z.jsonl", "decisions.jsonl"]);
+    expect(readFileSync(join(dir, "beta", "decisions.jsonl"), "utf8").split("\n")).toHaveLength(2);
+  });
+
+  test("writes captures with private permissions", async () => {
+    const path = await fileRecorder(dir).capture("beta", { request: { state: "s" } }, new Date("2026-10-08T12:00:00Z"));
+    expect(path.startsWith(join(dir, "beta", "captures"))).toBe(true);
+    expect(mode(path)).toBe(0o600);
+    expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ request: { state: "s" } });
+  });
+});
+
+describe("orgsForDecision", () => {
+  test("finds the organization in current and rotated logs, ignoring unrouted calls", async () => {
+    const recorder = fileRecorder(dir);
+    await recorder.log(entry("beta"));
+    mkdirSync(join(dir, "acme"), { recursive: true });
+    writeFileSync(join(dir, "acme", "decisions-20261001T000000Z.jsonl"), `${JSON.stringify({ ...entry("acme"), decision_id: "other" })}\n`);
+    await recorder.log({ ...entry(null), decision_id: "unrouted" });
+    expect(await recorder.orgsForDecision("0199c4a2-5b1e-7c3d-8e4f-0123456789ab")).toEqual(["beta"]);
+    expect(await recorder.orgsForDecision("other")).toEqual(["acme"]);
+    expect(await recorder.orgsForDecision("unrouted")).toEqual([]);
+  });
+});
+
+describe("pruneOld", () => {
+  test("deletes rotated logs and captures older than 90 days, keeping the live log", async () => {
+    const org = join(dir, "acme");
+    mkdirSync(join(org, "captures"), { recursive: true });
+    const old = new Date("2026-06-01T00:00:00Z");
+    const files = {
+      live: join(org, "decisions.jsonl"),
+      oldRotated: join(org, "decisions-20260601T000000Z.jsonl"),
+      newRotated: join(org, "decisions-20261001T000000Z.jsonl"),
+      oldCapture: join(org, "captures", "20260601T000000Z-abc.json"),
+      unrelated: join(org, "notes.txt"),
+    };
+    for (const path of Object.values(files)) writeFileSync(path, "x");
+    for (const path of [files.live, files.oldRotated, files.oldCapture, files.unrelated]) utimesSync(path, old, old);
+    await pruneOld(org, new Date("2026-10-08T00:00:00Z"));
+    const remaining = [...readdirSync(org), ...readdirSync(join(org, "captures"))].sort();
+    expect(remaining).toEqual(["captures", "decisions-20261001T000000Z.jsonl", "decisions.jsonl", "notes.txt"]);
+  });
+});

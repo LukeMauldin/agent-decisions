@@ -1,0 +1,23 @@
+{
+  "state": "Customer message: 'I was charged twice for my October subscription and need a refund today.'",
+  "questions": {
+    "route": {
+      "type": "choice",
+      "instructions": "Which team should handle the customer message in the state?",
+      "criteria": {
+        "billing": "Payments, charges, invoices, and refunds.",
+        "scheduling": "Appointments, rescheduling, and cancellations.",
+        "other": "Anything not covered by the other options."
+      }
+    },
+    "severity": {
+      "type": "score",
+      "instructions": "How severe is the customer's problem described in the state?",
+      "criteria": ["low", "medium", "high"]
+    },
+    "urgent": {
+      "type": "noul",
+      "instructions": "Does the customer message in the state ask for action today?"
+    }
+  }
+}

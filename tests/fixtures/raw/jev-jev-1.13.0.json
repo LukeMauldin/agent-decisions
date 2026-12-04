@@ -1,0 +1,38 @@
+{
+  "model": "jev-1.13.0",
+  "answers": {
+    "route": {
+      "type": "choice",
+      "choice": "billing",
+      "confidence": 1,
+      "probabilities": {
+        "other": 0,
+        "scheduling": 0,
+        "billing": 1
+      }
+    },
+    "severity": {
+      "type": "score",
+      "score": 1.08,
+      "confidence": 0.73,
+      "legend": {
+        "0": "low",
+        "1": "medium",
+        "2": "high"
+      },
+      "probabilities": {
+        "0": 0.05,
+        "1": 0.82,
+        "2": 0.13
+      }
+    },
+    "urgent": {
+      "type": "noul",
+      "noul": 0.97
+    }
+  },
+  "usage": {
+    "input_tokens": 426,
+    "output_tokens": 69
+  }
+}

@@ -1,0 +1,65 @@
+{
+  "model": "gpt-6-luna",
+  "answers": [
+    {
+      "type": "choice",
+      "name": "route",
+      "choice": "billing",
+      "probabilities": [
+        {
+          "value": "billing",
+          "probability": 1
+        },
+        {
+          "value": "scheduling",
+          "probability": 0
+        },
+        {
+          "value": "other",
+          "probability": 0
+        }
+      ],
+      "confidence": 1
+    },
+    {
+      "type": "score",
+      "name": "severity",
+      "score": 0.99,
+      "probabilities": [
+        {
+          "value": 0,
+          "label": "low",
+          "probability": 0.02
+        },
+        {
+          "value": 1,
+          "label": "medium",
+          "probability": 0.97
+        },
+        {
+          "value": 2,
+          "label": "high",
+          "probability": 0.01
+        }
+      ],
+      "confidence": 0.96
+    },
+    {
+      "type": "predicate",
+      "name": "urgent",
+      "probability": 1
+    }
+  ],
+  "usage": {
+    "input_tokens": 433,
+    "input_tokens_details": {
+      "cached_tokens": 0,
+      "cache_write_tokens": 0
+    },
+    "output_tokens": 0,
+    "output_tokens_details": {
+      "reasoning_tokens": 0
+    },
+    "total_tokens": 433
+  }
+}

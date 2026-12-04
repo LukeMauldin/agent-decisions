@@ -1,0 +1,38 @@
+#!/usr/bin/env zsh
+# Build decide and install it into INSTALL_DIR (default: $HOME/.local/bin).
+# Uses mise-managed Bun when mise is installed, falling back to bun on PATH.
+# Refuses installation unless typecheck and tests pass.
+set -euo pipefail
+
+repo_dir="${0:A:h:h}"
+target_dir="${INSTALL_DIR:-$HOME/.local/bin}"
+target="$target_dir/decide"
+
+if [[ -n "${1:-}" ]]; then
+  print -u2 -- "usage: $0"
+  exit 2
+fi
+
+cd "$repo_dir"
+if command -v mise >/dev/null 2>&1; then
+  bun="$(mise which bun)"
+elif command -v bun >/dev/null 2>&1; then
+  bun="$(command -v bun)"
+else
+  print -u2 -- "bun not found; install Bun $(sed -n 's/^bun = "\(.*\)"$/\1/p' mise.toml) or mise"
+  exit 1
+fi
+pinned="$(sed -n 's/^bun = "\(.*\)"$/\1/p' mise.toml)"
+actual="$("$bun" --version)"
+if [[ "$actual" != "$pinned" ]]; then
+  print -u2 -- "bun $actual does not match the pinned $pinned; run mise install or install Bun $pinned"
+  exit 1
+fi
+
+"$bun" install --frozen-lockfile
+"$bun" run check
+"$bun" run build
+
+install -d -m 0755 "$target_dir"
+install -m 0755 dist/decide "$target"
+print -- "installed $target ($("$target" version))"
