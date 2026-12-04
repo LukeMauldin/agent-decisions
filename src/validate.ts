@@ -195,7 +195,7 @@ export type ProviderLimits = {
 /** Conservative token estimate: UTF-8 bytes divided by three. */
 export function estimateTokens(request: NativeRequest): number {
   const body = JSON.stringify({ state: request.state, questions: request.questions });
-  return Math.ceil(new TextEncoder().encode(body).byteLength / 3);
+  return Math.ceil(Buffer.byteLength(body, "utf8") / 3);
 }
 
 /** Share of a truncating provider's context a request may use. */

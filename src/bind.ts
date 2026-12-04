@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
 import { DecideError } from "./errors.ts";
+import { sha256Hex } from "./log.ts";
 import type { JsonValue } from "./types.ts";
 
 const SEGMENT = /^[A-Za-z0-9_-]+$/;
@@ -98,7 +98,7 @@ export async function applyBindings(
       path: bind.path.join("."),
       file: bind.file,
       bytes: bytes.byteLength,
-      sha256: createHash("sha256").update(bytes).digest("hex"),
+      sha256: sha256Hex(bytes),
     });
   }
   return { state: root, records };

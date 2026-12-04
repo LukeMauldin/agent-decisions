@@ -21,7 +21,7 @@ import probeRequest from "./fixtures/probe-request.json";
 
 type Seen = { path: string; authorization: string | null; apiKey: string | null; body: Record<string, unknown> };
 
-let server: ReturnType<typeof Bun.serve>;
+let server: Bun.Server<undefined>;
 let seen: Seen[] = [];
 let reply: { status: number; body: unknown } = { status: 200, body: {} };
 
@@ -41,14 +41,12 @@ beforeAll(() => {
   });
 });
 
-afterAll(() => {
-  server.stop(true);
-});
+afterAll(() => server.stop(true));
 
 const request = validateRequest(probeRequest) as NativeRequest;
 
 function base(): string {
-  return `http://127.0.0.1:${server.port}`;
+  return server.url.origin;
 }
 
 async function call(provider: Provider, model: string, response: unknown, status = 200) {

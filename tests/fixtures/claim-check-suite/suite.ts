@@ -1,7 +1,7 @@
 /** A tiny generic suite for testing decide's calibration harness. */
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 
-export const SET_FILE = fileURLToPath(new URL("../claim-check/set.toml", import.meta.url));
+export const SET_FILE = join(import.meta.dir, "../claim-check/set.toml");
 
 export const MODELS = [{ label: "fake", org: "acme", provider: "jev", model: "jev-1.13.0" }];
 

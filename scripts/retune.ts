@@ -19,10 +19,10 @@
  * Candidate profiles are applied to the set's profiles.toml only with the
  * user's approval.
  */
-import { readdir, readFile, writeFile } from "node:fs/promises";
+import { readdir, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { defaultStateDir, type FeedbackEntry, type LogEntry } from "../src/log.ts";
+import { defaultStateDir, parseJsonl, type FeedbackEntry, type LogEntry } from "../src/log.ts";
 import { escalationsFor, profileFor, type Profile, type QuestionSet } from "../src/sets.ts";
 import { currentRecords, grid, profileOf, readRecords, tally, thresholdNames } from "./calibrate.ts";
 import { loadSuite, servesCase, type Suite } from "./suite.ts";
@@ -30,11 +30,8 @@ import { loadSuite, servesCase, type Suite } from "./suite.ts";
 type Labelled = { readonly decisionId: string; readonly entry: LogEntry; readonly worthy: boolean };
 
 async function lines<T>(path: string): Promise<T[]> {
-  const text = await readFile(path, "utf8").catch(() => "");
-  return text
-    .split("\n")
-    .filter((line) => line.trim() !== "")
-    .map((line) => JSON.parse(line) as T);
+  const bytes = await Bun.file(path).bytes().catch(() => undefined);
+  return bytes === undefined ? [] : parseJsonl<T>(bytes);
 }
 
 /** Label logged calls with the latest feedback for their decision ID; shadows share the primary's ID. */
@@ -220,12 +217,17 @@ async function main(): Promise<void> {
       `- Candidate: ${formatThresholds(best.thresholds)}; synthetic tuning misses ≤ ${floor}; real misses ${best.real.missed}/${best.real.worthy}, real false escalations ${best.real.falseEscalations}/${best.real.ok}.`,
       "",
       "```toml",
-      "[[calibrated]]",
-      `provider = "${provider}"`,
-      `model = "${model}"`,
-      `set_digest = "${set.digest}"`,
-      ...Object.entries(best.thresholds).map(([name, value]) => `${name} = ${value}`),
-      `report = "re-tuned on real shadow data; see the local retune report"`,
+      Bun.TOML.stringify({
+        calibrated: [
+          {
+            provider,
+            model,
+            set_digest: set.digest,
+            ...best.thresholds,
+            report: "re-tuned on real shadow data; see the local retune report",
+          },
+        ],
+      }).trimEnd(),
       "```",
       "",
     );

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { canonicalJson, fileRecorder, pruneOld, ROTATE_BYTES, UNROUTED, type LogEntry } from "../src/log.ts";
+import { canonicalJson, fileRecorder, parseJsonl, pruneOld, ROTATE_BYTES, UNROUTED, type LogEntry } from "../src/log.ts";
 
 let dir: string;
 
@@ -43,6 +43,21 @@ describe("canonicalJson", () => {
     expect(canonicalJson({ b: 1, a: { d: [3, { z: 1, y: 2 }], c: undefined } })).toBe(
       '{"a":{"d":[3,{"y":2,"z":1}]},"b":1}',
     );
+  });
+});
+
+describe("parseJsonl", () => {
+  test("parses empty, blank, whitespace-only, and valid JSONL inputs", () => {
+    expect(parseJsonl("")).toEqual([]);
+    expect(parseJsonl(new Uint8Array())).toEqual([]);
+    expect(parseJsonl("   \n\t\r\n  ")).toEqual([]);
+    expect(parseJsonl<{ a: number }>('{"a":1}\n   \n\n{"a":2}\n')).toEqual([{ a: 1 }, { a: 2 }]);
+    expect(parseJsonl<{ a: number }>(new TextEncoder().encode('{"a":1}\n{"a":2}'))).toEqual([{ a: 1 }, { a: 2 }]);
+  });
+
+  test("rejects malformed and truncated JSONL lines", () => {
+    expect(() => parseJsonl('{"a":1}\n{bad}\n')).toThrow(SyntaxError);
+    expect(() => parseJsonl('{"a":1}\n{"a":')).toThrow(SyntaxError);
   });
 });
 
@@ -92,6 +107,19 @@ describe("orgsForDecision", () => {
     expect(await recorder.orgsForDecision("0199c4a2-5b1e-7c3d-8e4f-0123456789ab")).toEqual(["beta"]);
     expect(await recorder.orgsForDecision("other")).toEqual(["acme"]);
     expect(await recorder.orgsForDecision("unrouted")).toEqual([]);
+  });
+});
+
+describe("lookupDecision", () => {
+  test("tolerates whitespace-only log lines and ignores top-level files in stateDir", async () => {
+    const recorder = fileRecorder(dir);
+    const target = entry("acme");
+    mkdirSync(join(dir, "acme"), { recursive: true, mode: 0o700 });
+    writeFileSync(join(dir, "retune-report.md"), "# local report\n");
+    writeFileSync(join(dir, "acme", "decisions.jsonl"), `\n   \n${JSON.stringify(target)}\n  \t \n`);
+    const found = await recorder.lookupDecision?.(target.decision_id);
+    expect(found).toEqual([target]);
+    expect(await recorder.orgsForDecision(target.decision_id)).toEqual(["acme"]);
   });
 });
 

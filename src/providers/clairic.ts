@@ -123,7 +123,7 @@ export function estimateExtractTokens(request: ExtractRequest): number {
     ...(request.reference_date === undefined ? {} : { reference_date: request.reference_date }),
     ...(request.options === undefined ? {} : { options: request.options }),
   });
-  return Math.ceil(new TextEncoder().encode(body).byteLength / 3);
+  return Math.ceil(Buffer.byteLength(body, "utf8") / 3);
 }
 
 /** Enforce conservative pre-flight budget before calling Clairic. */

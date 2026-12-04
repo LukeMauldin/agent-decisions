@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import { normalizeAnswers } from "../src/answers.ts";
 import { DecideError } from "../src/errors.ts";
 import {
@@ -15,7 +15,7 @@ import type { ProviderAnswer } from "../src/types.ts";
 import rawProfiles from "./fixtures/claim-check/profiles.toml";
 import rawSet from "./fixtures/claim-check/set.toml";
 
-export const SET_FILE = fileURLToPath(new URL("./fixtures/claim-check/set.toml", import.meta.url));
+export const SET_FILE = join(import.meta.dir, "fixtures/claim-check/set.toml");
 const set = await loadSetFile(SET_FILE);
 
 export const claimState = {

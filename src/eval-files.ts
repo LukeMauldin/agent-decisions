@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { lstatSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -7,7 +6,7 @@ import { CONTRACT_VERSION, parseNativeRequest, publicEnvelope } from "./contract
 import { answeredEnvelope, unresolvedEnvelope, type Envelope, type EnvelopeContext } from "./envelope.ts";
 import { DecideError, asDecideError, exitCodeFor } from "./errors.ts";
 import { evaluate } from "./execute.ts";
-import { canonicalJson, logEntryFor } from "./log.ts";
+import { canonicalJson, logEntryFor, sha256Hex } from "./log.ts";
 import type { Route, RouteRequest } from "./route.ts";
 import { escalationsFor, loadSetFile, profileFor, ruleEvaluations, validateSetState, type QuestionSet } from "./sets.ts";
 import type { JsonValue, NativeRequest } from "./types.ts";
@@ -157,10 +156,6 @@ async function discoverTargets(
     throw new DecideError("invalid_input", "eval-files requires at least one FILE or --root/--include match");
   }
   return { targets, skipped };
-}
-
-function sha256Hex(data: string | Uint8Array): string {
-  return createHash("sha256").update(data).digest("hex");
 }
 
 function withSetOutcome(answered: Envelope, set: QuestionSet, providerName: string, model: string): Envelope {

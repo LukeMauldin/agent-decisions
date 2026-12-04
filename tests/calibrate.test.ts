@@ -1,11 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import { normalizeAnswers } from "../src/answers.ts";
 import type { Answer, ProviderAnswer } from "../src/types.ts";
 import { checkSuite, chooseThresholds, currentRecords, grid, tally, thresholdNames, type CallRecord } from "../scripts/calibrate.ts";
 import { caseHash, loadSuite, servesCase } from "../scripts/suite.ts";
 
-const suite = await loadSuite(fileURLToPath(new URL("./fixtures/claim-check-suite/", import.meta.url)));
+const suite = await loadSuite(join(import.meta.dir, "fixtures/claim-check-suite"));
 const byId = new Map(suite.cases.map((c) => [c.id, c]));
 
 function answers(choice: string, agreeProbability: number): Record<string, Answer> {

@@ -30,6 +30,7 @@ import { normalizeAnswers } from "../src/answers.ts";
 import { defaultConfigPath, loadConfig } from "../src/config.ts";
 import { DecideError } from "../src/errors.ts";
 import { evaluate } from "../src/execute.ts";
+import { parseJsonl } from "../src/log.ts";
 import { configRouter } from "../src/route.ts";
 import { escalationsFor, validateSetState, type Profile, type QuestionSet } from "../src/sets.ts";
 import type { Answer, ChoiceQuestion, ProviderAnswer, Questions } from "../src/types.ts";
@@ -69,10 +70,7 @@ function permute(questions: Questions, perm: number): Questions {
 export async function readRecords(file: string): Promise<CallRecord[]> {
   const handle = Bun.file(file);
   if (!(await handle.exists())) return [];
-  return (await handle.text())
-    .split("\n")
-    .filter((line) => line.trim() !== "")
-    .map((line) => JSON.parse(line) as CallRecord);
+  return parseJsonl<CallRecord>(await handle.bytes());
 }
 
 /** The latest record per (case, repeat, perm) whose set digest and case state are current. */
@@ -209,8 +207,6 @@ export function checkSuite(suite: Suite): string[] {
   return problems;
 }
 
-const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
-
 function parsePositiveInt(flag: string, raw: string | undefined, fallback: number, max: number): number {
   if (raw === undefined) return fallback;
   const value = Number(raw);
@@ -268,7 +264,7 @@ async function run(suite: Suite, values: Record<string, string | undefined>): Pr
             const decideError = error instanceof DecideError ? error : new DecideError("internal", String(error));
             // Rate limits are re-queued by the harness; decide itself never retries.
             if (decideError.category === "unavailable" && attempt < 5) {
-              await sleep(5_000 * attempt);
+              await Bun.sleep(5_000 * attempt);
               continue;
             }
             failures += 1;
@@ -485,13 +481,18 @@ async function report(suite: Suite): Promise<void> {
       "Candidate profile (apply only after the label review):",
       "",
       "```toml",
-      "[[calibrated]]",
-      `provider = "${model.provider}"`,
-      `model = "${records[0]?.model ?? model.model}"`,
-      `set_digest = "${set.digest}"`,
-      ...Object.entries(chosen.thresholds).map(([name, value]) => `${name} = ${value}`),
-      // Relative to profiles.toml, where the profile is pasted.
-      `report = "${relative(dirname(suite.setFile), reportPath)}"`,
+      Bun.TOML.stringify({
+        calibrated: [
+          {
+            provider: model.provider,
+            model: records[0]?.model ?? model.model,
+            set_digest: set.digest,
+            ...chosen.thresholds,
+            // Relative to profiles.toml, where the profile is pasted.
+            report: relative(dirname(suite.setFile), reportPath),
+          },
+        ],
+      }).trimEnd(),
       "```",
       "",
     );

@@ -28,6 +28,7 @@ if [[ "$actual" != "$pinned" ]]; then
   print -u2 -- "bun $actual does not match the pinned $pinned; run mise install or install Bun $pinned"
   exit 1
 fi
+export PATH="${bun:h}:$PATH"
 
 "$bun" install --frozen-lockfile
 "$bun" run check

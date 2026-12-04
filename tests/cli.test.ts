@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import { main, MAX_REQUEST_BYTES, type CliDeps } from "../src/cli.ts";
 import type { Envelope } from "../src/envelope.ts";
 import { FakeProvider, type FakeStep } from "../src/providers/fake.ts";
@@ -75,7 +75,7 @@ function memoryRecorder(
   };
 }
 
-export function testDeps(overrides: Partial<CliDeps> & { stdout?: (t: string) => void } = {}): CliDeps {
+export function testDeps(overrides: Partial<CliDeps> = {}): CliDeps {
   return {
     readStdin: async () => new Uint8Array(),
     readFile: async () => {
@@ -293,10 +293,10 @@ describe("decide commands", () => {
 });
 
 describe("decide eval with a question set file", () => {
-  const fixtureDir = fileURLToPath(new URL("./fixtures/claim-check/", import.meta.url));
+  const fixtureDir = join(import.meta.dir, "fixtures/claim-check");
   const files: Record<string, string> = {
-    "claim/set.toml": readFileSync(`${fixtureDir}set.toml`, "utf8"),
-    "claim/profiles.toml": readFileSync(`${fixtureDir}profiles.toml`, "utf8"),
+    "claim/set.toml": readFileSync(join(fixtureDir, "set.toml"), "utf8"),
+    "claim/profiles.toml": readFileSync(join(fixtureDir, "profiles.toml"), "utf8"),
     "summary.txt": "A 40-minute outage affected the EU region.\n",
   };
   const state = { request: "Summarise the incident report", mode: "draft", evidence: { source: "The outage lasted 40 minutes in the EU region." } };
@@ -361,14 +361,14 @@ describe("decide eval with a question set file", () => {
 describe("decide set-info", () => {
   test("prints the set's digest and profiles", async () => {
     let out = "";
-    const fixtureDir = fileURLToPath(new URL("./fixtures/claim-check/", import.meta.url));
+    const fixtureDir = join(import.meta.dir, "fixtures/claim-check");
     const deps = testDeps({
       readFile: async (path) => new TextEncoder().encode(readFileSync(path, "utf8")),
       write: (text) => {
         out += text;
       },
     });
-    expect(await main(["set-info", "--set-file", `${fixtureDir}set.toml`], deps)).toBe(0);
+    expect(await main(["set-info", "--set-file", join(fixtureDir, "set.toml")], deps)).toBe(0);
     const info = JSON.parse(out);
     expect(info.set).toBe("claim-check@1");
     expect(info.digest).toMatch(/^[0-9a-f]{64}$/);

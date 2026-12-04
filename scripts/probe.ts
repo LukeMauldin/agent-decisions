@@ -8,7 +8,6 @@
  */
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { DecideError } from "../src/errors.ts";
 import { postJson } from "../src/http.ts";
@@ -85,17 +84,14 @@ if (provider === "jev") {
 
 try {
   const key = await readKeyFile(keyFile);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 30_000);
   const headers: Record<string, string> =
     provider === "gemini" ? { "x-goog-api-key": key } : { authorization: `Bearer ${key}` };
   const response = await postJson(url, {
     headers,
     body: wire(provider, model),
-    signal: controller.signal,
+    signal: AbortSignal.timeout(30_000),
   });
-  clearTimeout(timer);
-  const dir = fileURLToPath(new URL("../tests/fixtures/raw/", import.meta.url));
+  const dir = join(import.meta.dir, "../tests/fixtures/raw");
   await mkdir(dir, { recursive: true });
   const path = join(dir, `${provider}-${model}.json`);
   await Bun.write(path, `${JSON.stringify(JSON.parse(response.text), null, 2)}\n`);

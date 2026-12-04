@@ -17,7 +17,7 @@
   "scripts": {
     "test": "bun test",
     "typecheck": "tsc --noEmit",
-    "build": "bun build --compile --minify src/cli.ts --outfile dist/decide",
+    "build": "bun build --compile --minify --bytecode --no-compile-autoload-dotenv --no-compile-autoload-bunfig --reject-unresolved --no-deprecated-namespace-object-setters --compile-exec-argv=\"--disallow-code-generation-from-strings=strict\" src/cli.ts --outfile dist/decide",
     "check": "bun run typecheck && bun test"
   },
   "devDependencies": {

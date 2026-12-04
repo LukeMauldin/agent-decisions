@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { appendFile, chmod, mkdir, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -28,8 +27,16 @@ export function canonicalJson(value: unknown): string {
   return JSON.stringify(value);
 }
 
-export function sha256Hex(text: string): string {
-  return createHash("sha256").update(text).digest("hex");
+export function sha256Hex(data: string | Uint8Array): string {
+  return Bun.CryptoHasher.hash("sha256", data, "hex");
+}
+
+/** Parse newline-delimited JSON strictly; rejects malformed or truncated lines. */
+export function parseJsonl<T = unknown>(input: string | Uint8Array): T[] {
+  const parsed = Bun.JSONL.parseChunk(input);
+  if (parsed.error !== null) throw parsed.error;
+  if (!parsed.done) throw new SyntaxError("incomplete trailing JSONL entry");
+  return parsed.values as T[];
 }
 
 /** One metadata line. Raw state is never included. */
@@ -171,12 +178,14 @@ export function fileRecorder(stateDir: string): Recorder {
   return {
     async lookupDecision(decisionId) {
       const found: LogEntry[] = [];
-      for (const org of await readdir(stateDir).catch(() => [] as string[])) {
-        if (org === UNROUTED) continue;
+      for (const dirEntry of await readdir(stateDir, { withFileTypes: true }).catch(() => [])) {
+        if (!dirEntry.isDirectory() || dirEntry.name === UNROUTED) continue;
+        const org = dirEntry.name;
         const dir = join(stateDir, org);
-        for (const file of (await readdir(dir).catch(() => [] as string[])).filter(name => name === LOG_FILE || ROTATED.test(name))) {
-          for (const line of (await readFile(join(dir, file), "utf8")).split("\n").filter(Boolean)) {
-            const entry = JSON.parse(line) as LogEntry;
+        for (const file of (await readdir(dir).catch(() => [] as string[])).filter((name) => name === LOG_FILE || ROTATED.test(name))) {
+          const bytes = await Bun.file(join(dir, file)).bytes().catch(() => undefined);
+          if (bytes === undefined) continue;
+          for (const entry of parseJsonl<LogEntry>(bytes)) {
             if (entry.decision_id === decisionId && entry.org === org) found.push(entry);
           }
         }
@@ -206,8 +215,9 @@ export function fileRecorder(stateDir: string): Recorder {
     async orgsForDecision(decisionId) {
       const needle = `"decision_id":${JSON.stringify(decisionId)}`;
       const orgs: string[] = [];
-      for (const org of await readdir(stateDir).catch(() => [] as string[])) {
-        if (org === UNROUTED) continue;
+      for (const dirEntry of await readdir(stateDir, { withFileTypes: true }).catch(() => [])) {
+        if (!dirEntry.isDirectory() || dirEntry.name === UNROUTED) continue;
+        const org = dirEntry.name;
         const dir = join(stateDir, org);
         const files = (await readdir(dir).catch(() => [] as string[])).filter((name) => name === LOG_FILE || ROTATED.test(name));
         for (const file of files) {

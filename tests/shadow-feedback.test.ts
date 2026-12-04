@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import { main, type CliDeps } from "../src/cli.ts";
 import { parseConfig } from "../src/config.ts";
 import type { Envelope } from "../src/envelope.ts";
@@ -8,18 +8,18 @@ import type { FeedbackEntry, LogEntry, Recorder } from "../src/log.ts";
 import { FakeProvider, type FakeStep } from "../src/providers/fake.ts";
 import { configRouter, type Route } from "../src/route.ts";
 
-const fixtureDir = fileURLToPath(new URL("./fixtures/claim-check/", import.meta.url));
+const fixtureDir = join(import.meta.dir, "fixtures/claim-check");
 const summary = "A 40-minute outage affected the EU region.\n";
 const files: Record<string, string> = {
-  "claim/set.toml": readFileSync(`${fixtureDir}set.toml`, "utf8"),
-  "claim/profiles.toml": readFileSync(`${fixtureDir}profiles.toml`, "utf8"),
+  "claim/set.toml": readFileSync(join(fixtureDir, "set.toml"), "utf8"),
+  "claim/profiles.toml": readFileSync(join(fixtureDir, "profiles.toml"), "utf8"),
   "summary.txt": summary,
 };
 const request = JSON.stringify({
   state: { request: "Summarise the incident report", mode: "draft", evidence: { source: "The outage lasted 40 minutes in the EU region." } },
 });
 const bindArgs = ["--set-file", "claim/set.toml", "--bind", "evidence.summary=summary.txt"];
-const summarySha = new Bun.CryptoHasher("sha256").update(summary).digest("hex");
+const summarySha = Bun.CryptoHasher.hash("sha256", summary, "hex");
 
 const safe: FakeStep = {
   kind: "answers",

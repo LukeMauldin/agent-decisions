@@ -13,8 +13,8 @@ export type JsonResponse = {
 
 /**
  * Failures that happen before any request byte could reach the provider:
- * DNS, refused connections, and TLS verification. Anything else after
- * `fetch` starts may have reached it.
+ * DNS, refused connections, proxy tunnels, and TLS verification. Anything
+ * else after `fetch` starts may have reached it.
  */
 const NOT_SENT_CODES = new Set([
   "ConnectionRefused",
@@ -23,6 +23,7 @@ const NOT_SENT_CODES = new Set([
   "EAI_AGAIN",
   "DNSException",
   "FailedToOpenSocket",
+  "ERR_PROXY_TUNNEL",
   "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
   "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
   "CERT_HAS_EXPIRED",
@@ -106,7 +107,7 @@ export async function postJson(
   }
   let text: string;
   try {
-    const bytes = new Uint8Array(await response.arrayBuffer());
+    const bytes = await response.bytes();
     if (bytes.byteLength > MAX_RESPONSE_BYTES) {
       throw new DecideError("invalid_response", `provider response exceeds ${MAX_RESPONSE_BYTES} bytes`);
     }

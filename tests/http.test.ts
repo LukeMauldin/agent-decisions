@@ -34,8 +34,8 @@ describe("classifyStatus", () => {
 });
 
 describe("classifyFetchError", () => {
-  test("treats DNS, refused, and TLS failures as not sent", () => {
-    for (const code of ["ConnectionRefused", "ENOTFOUND", "UNABLE_TO_VERIFY_LEAF_SIGNATURE"]) {
+  test("treats DNS, refused, proxy tunnel, and TLS failures as not sent", () => {
+    for (const code of ["ConnectionRefused", "ENOTFOUND", "ERR_PROXY_TUNNEL", "UNABLE_TO_VERIFY_LEAF_SIGNATURE"]) {
       const error = classifyFetchError(Object.assign(new Error("x"), { code }), live);
       expect(error.category).toBe("unavailable");
       expect(error.outcomeUnknown).toBe(false);

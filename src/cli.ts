@@ -21,10 +21,11 @@ import {
   EXPECTED_OUTCOMES,
   fileRecorder,
   logEntryFor,
+  sha256Hex,
   type ExpectedOutcome,
+  type LogEntry,
   type Recorder,
 } from "./log.ts";
-import { createHash } from "node:crypto";
 import {
   configExtractRouter,
   configRouter,
@@ -363,10 +364,6 @@ async function judge(argv: readonly string[], deps: CliDeps, progress: Progress,
   return set === null ? answered : withSetOutcome(answered, set, route.provider.name, result.model);
 }
 
-function sha256Hex(data: string | Uint8Array): string {
-  return createHash("sha256").update(data).digest("hex");
-}
-
 function requestDigest(request: NativeRequest | null): string | null {
   return request === null ? null : sha256Hex(canonicalJson({ state: request.state, questions: request.questions }));
 }
@@ -479,7 +476,7 @@ async function runFeedback(argv: readonly string[], deps: CliDeps): Promise<numb
       const primaries = records.filter((r) => r.role === "primary");
       if (primaries.length !== 1 || primaries[0]?.org === null)
         throw new DecideError("policy", "expected exactly one recorded primary decision");
-      const record = primaries[0] as import("./log.ts").LogEntry;
+      const record = primaries[0] as LogEntry;
       if (record.request_sha256 !== values["request-sha256"])
         throw new DecideError("invalid_input", "request digest does not match the recorded packet");
       const answer = Object.hasOwn(record.answers, values.question) ? record.answers[values.question] : undefined;
@@ -933,8 +930,8 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
 
 export function defaultDeps(): CliDeps {
   return {
-    readStdin: async () => new Uint8Array(await Bun.stdin.arrayBuffer()),
-    readFile: async (path) => new Uint8Array(await Bun.file(path).arrayBuffer()),
+    readStdin: () => Bun.stdin.bytes(),
+    readFile: (path) => Bun.file(path).bytes(),
     write: (text) => {
       process.stdout.write(text);
     },

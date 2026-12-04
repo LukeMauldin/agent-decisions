@@ -11,7 +11,6 @@
  * names key files. Runs, the report, and the label review live in the suite.
  */
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { canonicalJson, sha256Hex } from "../src/log.ts";
 import { loadSetFile, type QuestionSet } from "../src/sets.ts";
 import type { JsonObject } from "../src/types.ts";
@@ -86,7 +85,7 @@ function checkModel(raw: unknown, index: number): SuiteModel {
 
 /** Load and check a suite directory. */
 export async function loadSuite(dir: string): Promise<Suite> {
-  const module = (await import(pathToFileURL(join(dir, "suite.ts")).href)) as Record<string, unknown>;
+  const module = (await import(Bun.pathToFileURL(join(dir, "suite.ts")).href)) as Record<string, unknown>;
   if (typeof module.SET_FILE !== "string") fail("SET_FILE must be exported as a path");
   if (!Array.isArray(module.CASES) || module.CASES.length === 0) fail("CASES must be a non-empty array");
   if (!Array.isArray(module.MODELS)) fail("MODELS must be an array");

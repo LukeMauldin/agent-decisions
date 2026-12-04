@@ -1,5 +1,6 @@
 import type { BindRecord } from "./bind.ts";
 import type { DecideError, ErrorCategory } from "./errors.ts";
+import type { RuleEvaluation } from "./sets.ts";
 import type { Answer, Usage } from "./types.ts";
 
 export const SCHEMA_VERSION = 1;
@@ -16,7 +17,7 @@ export type Envelope = {
   readonly shadow: boolean;
   readonly request_sha256?: string | null;
   readonly validation?: { readonly checked: readonly string[]; readonly not_checked: readonly string[] };
-  readonly rule_evaluations?: readonly import("./sets.ts").RuleEvaluation[];
+  readonly rule_evaluations?: readonly RuleEvaluation[];
   readonly answers: Readonly<Record<string, Answer>>;
   readonly org: string | null;
   readonly provider: string | null;
