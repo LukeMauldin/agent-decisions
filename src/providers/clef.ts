@@ -5,10 +5,10 @@ import type { ProviderLimits } from "../validate.ts";
 import { bad, isRecord, parseSystemOneAnswers, parseUsage } from "./parse.ts";
 import type { Provider, ProviderCallContext, ProviderResult } from "./types.ts";
 
-export const CLEF_MODELS = ["clef", "clef-flash"] as const;
+export const CLEF_MODELS = ["clef", "clef-flash", "clef-2"] as const;
 export type ClefModel = (typeof CLEF_MODELS)[number];
 
-/** Documented at https://developers.cloudflare.com/workers-ai/models/clef/. */
+/** Documented at https://developers.cloudflare.com/workers-ai/models/clef-2/. */
 export const CLEF_LIMITS: ProviderLimits = {
   maxQuestions: 64,
   contextTokens: 65_536,

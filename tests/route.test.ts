@@ -132,6 +132,12 @@ describe("configRouter", () => {
     await expect(router()(at("beta/repo", { provider: "jev" }))).rejects.toThrow("not configured for beta");
   });
 
+  test("routes Clef 2 through the configured Clef provider", async () => {
+    const route = await router()(at("beta/repo", { provider: "clef", model: "clef-2" }));
+    expect(route.model).toBe("clef-2");
+    expect(seen.at(-1)).toEqual({ name: "clef", key: "clef-key" });
+  });
+
   test("rejects a non-Clef model for Clef", async () => {
     await expect(router()(at("beta/repo", { model: "gpt-6-luna" }))).rejects.toThrow("not a Clef model");
     expect((await router()(at("beta/repo", { model: "clef-flash" }))).model).toBe("clef-flash");

@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { DecideError } from "../src/errors.ts";
 import { evaluate } from "../src/execute.ts";
 import { ClairicClient, validateExtractRequest } from "../src/providers/clairic.ts";
-import { ClefProvider } from "../src/providers/clef.ts";
+import { ClefProvider, clefUrl } from "../src/providers/clef.ts";
 import { GeminiProvider, toGeminiQuestion } from "../src/providers/gemini.ts";
 import { JevProvider } from "../src/providers/jev.ts";
 import { OpenAiProvider, parseOpenAiAnswers } from "../src/providers/openai.ts";
@@ -83,12 +83,13 @@ describe("Jev adapter", () => {
 describe("Clef adapter", () => {
   const account = "0123456789abcdef0123456789abcdef";
   const provider = () =>
-    new ClefProvider({ key: "clef-test-key", accountId: account, url: (model) => `${base()}/ai/run/${model}` });
+    new ClefProvider({ key: "clef-test-key", accountId: account, url: (model) => `${base()}${new URL(clefUrl(account, model)).pathname}` });
 
-  test("names the model in the URL and the body", async () => {
-    await call(provider(), "clef-flash", clefRaw);
-    expect(seen[0]?.path).toBe("/ai/run/clef-flash");
-    expect(seen[0]?.body.model).toBe("clef-flash");
+  test.each(["clef-flash", "clef-2"])("names %s in the URL and the body", async (model) => {
+    const result = await call(provider(), model, { ...clefRaw, result: { ...clefRaw.result, model } });
+    expect(result.model).toBe(model);
+    expect(seen[0]?.path).toBe(`/client/v4/accounts/${account}/ai/run/@cf/cloudflare/${model}`);
+    expect(seen[0]?.body.model).toBe(model);
     expect(seen[0]?.body.questions).toEqual(request.questions);
   });
 

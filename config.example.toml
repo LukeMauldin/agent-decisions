@@ -10,7 +10,7 @@ default_provider = "clef"
 paths = ["~/projects/example-org"]
 
 [orgs.work.providers.clef]
-model = "clef"              # or "clef-flash" (Cloudflare Workers AI, Zero Data Retention)
+model = "clef"              # or "clef-2" or "clef-flash" (Cloudflare Workers AI, Zero Data Retention)
 account_id = "<32-char-cloudflare-account-id>"
 key_file = "~/.config/agent-decisions/keys/work-cloudflare.key"
 

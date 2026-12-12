@@ -52,9 +52,12 @@ Documented adapter bounds enforced by local validation and execution:
 - **Google Decisions (`gemini`, `gemini-decision-1`):** requires `paid_tier = true` in config;
   receives non-empty text (JSON state serialized as text); up to 1,000 questions, 255 choice options,
   255 score levels, 262,144-token context; question IDs must match `^[A-Za-z0-9_-]{1,64}$` (no dots).
-- **Cloudflare Clef (`clef`, `clef`/`clef-flash`):** native JSON state; up to 64 questions,
-  65,536-token context; because Clef silently truncates oversized text state, `decide` enforces a
-  conservative 75% pre-flight token budget.
+- **Cloudflare Clef** supports `clef`, `clef-flash`, and `clef-2` (since 0.4.1) under provider `clef`.
+  For [Clef 2](https://developers.cloudflare.com/workers-ai/models/clef-2/), `--model clef-2` selects
+  `@cf/cloudflare/clef-2` and sends `"model": "clef-2"` in the body. The adapter accepts text or
+  native JSON and up to 64 questions. It budgets 75% of the 65,536-token Clef and Clef 2 context
+  to reduce the risk of silent truncation. [Clef-flash](https://developers.cloudflare.com/workers-ai/models/clef-flash/)
+  has a smaller context window than this shared check assumes.
 - **TypeSafe Jev (`jev`, `jev-1.14.0`):** native JSON state; up to 255 choice options, 10 score
   levels, 64,000-token context.
 - **OpenAI Decisions (`openai`, `gpt-6-luna`):** receives JSON state serialized as text; up to
