@@ -13,7 +13,10 @@
   "type": "module",
   "exports": {
     ".": "./src/cli.ts",
-    "./core": "./src/core.ts"
+    "./core": {
+      "types": "./types/core.d.ts",
+      "default": "./src/core.ts"
+    }
   },
   "bin": {
     "decide": "src/cli.ts"
@@ -22,7 +25,9 @@
     "test": "bun test",
     "typecheck": "tsc --noEmit",
     "build": "bun build --compile --minify --bytecode --no-compile-autoload-dotenv --no-compile-autoload-bunfig --reject-unresolved --no-deprecated-namespace-object-setters --compile-exec-argv=\"--disallow-code-generation-from-strings=strict\" src/cli.ts --outfile dist/decide",
-    "check": "bun run typecheck && bun test",
+    "build:types": "bun scripts/types.ts",
+    "check:types": "bun scripts/types.ts --check",
+    "check": "bun run typecheck && bun run check:types && bun test",
     "test:node": "node --test \"tests-node/**/*.test.ts\""
   },
   "devDependencies": {

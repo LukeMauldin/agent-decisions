@@ -66,6 +66,8 @@ decide auth logout --org hosted
 
 `agent-decisions/core` (`src/core.ts`) is the filesystem-free, Bun-free API for hosted services. It runs on Bun and on Node.js 26 with type stripping and has no runtime dependencies. Build a `Config` in memory, route with `configRouter(config, { env, readKey, http: { redactErrorBody: true } })` (the default `readKey` fails closed with `policy: missing provider secret`), call `evalPacket` or `extractPacket` with set TOML text and binding metadata, and render evaluation envelopes with `publicEnvelope`. `tests/core-guard.test.ts` rejects any `Bun` global or `node:fs` import reachable from the module, and `bun run test:node` runs its Node.js tests.
 
+The `./core` export carries a `types` condition that points to committed declarations in `types/` (generated from `src/core.ts` by `tsconfig.types.json`). TypeScript consumers type-check against those declarations, not against `src/`, so their own compiler flags do not apply to this package's sources. After a change to anything reachable from `src/core.ts`, run `bun run build:types` and commit `types/`; `bun run check:types` (part of `bun run check` and CI) fails when `types/` is out of date.
+
 ## Calibration
 
 `decide compare --request STUDY.json` evaluates recorded binary judges, reviewer, and cascade results offline, separately by cohort. Missing review outcomes stay unknown.
