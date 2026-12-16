@@ -138,10 +138,14 @@ export function validateExtractForClairic(request: ExtractRequest): void {
   }
 }
 
-function unwrap(body: unknown): Record<string, unknown> {
+function unwrap(body: unknown, redactErrorBody = false): Record<string, unknown> {
   if (!isRecord(body)) throw bad("Clairic response must be a JSON object");
   if (body.success !== true) {
-    const errors = Array.isArray(body.errors) ? JSON.stringify(body.errors).slice(0, 300) : "no errors reported";
+    const errors = redactErrorBody
+      ? "details redacted"
+      : Array.isArray(body.errors)
+        ? JSON.stringify(body.errors).slice(0, 300)
+        : "no errors reported";
     throw bad(`Clairic reported failure: ${errors}`);
   }
   if (!isRecord(body.result)) throw bad("Clairic response has no result object");
@@ -195,12 +199,14 @@ export class ClairicClient {
   private readonly key: string;
   private readonly url: string;
   private readonly fetchImpl: typeof fetch | undefined;
+  private readonly redactErrorBody: boolean;
 
   constructor(options: {
     readonly key: string;
     readonly accountId: string;
     readonly url?: string;
     readonly fetchImpl?: typeof fetch;
+    readonly redactErrorBody?: boolean;
   }) {
     if (!ACCOUNT_ID.test(options.accountId)) {
       throw new DecideError("policy", "Clairic account_id must be 32 lowercase hex characters");
@@ -208,6 +214,7 @@ export class ClairicClient {
     this.key = options.key;
     this.url = options.url ?? clairicUrl(options.accountId);
     this.fetchImpl = options.fetchImpl;
+    this.redactErrorBody = options.redactErrorBody === true;
   }
 
   async extract(
@@ -230,8 +237,9 @@ export class ClairicClient {
       body,
       signal: context.signal,
       ...(this.fetchImpl === undefined ? {} : { fetchImpl: this.fetchImpl }),
+      ...(this.redactErrorBody ? { redactErrorBody: true } : {}),
     });
-    const result = unwrap(response.body);
+    const result = unwrap(response.body, this.redactErrorBody);
     if (!isRecord(result.answers)) throw bad("Clairic response answers must be an object");
     for (const name of Object.keys(request.fields)) {
       if (!Object.hasOwn(result.answers, name)) {

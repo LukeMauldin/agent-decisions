@@ -12,7 +12,8 @@
  */
 import { join } from "node:path";
 import { canonicalJson, sha256Hex } from "../src/log.ts";
-import { loadSetFile, type QuestionSet } from "../src/sets.ts";
+import { loadSetFile } from "../src/set-file.ts";
+import type { QuestionSet } from "../src/sets.ts";
 import type { JsonObject } from "../src/types.ts";
 
 export type Expected = "proceed" | "escalate";

@@ -12,7 +12,15 @@ export type BindSpec = {
   readonly file: string;
 };
 
-/** Provenance of one bound file. */
+/** Provenance of one bound file without its local path: all a hosted service ever sees or logs. */
+export type BindingMeta = {
+  readonly path: string;
+  readonly bytes: number;
+  /** SHA-256 of the file's raw bytes, so the caller can tie a decision to the exact file it bound. */
+  readonly sha256: string;
+};
+
+/** Provenance of one bound file, including the local file it came from. */
 export type BindRecord = {
   readonly path: string;
   readonly file: string;

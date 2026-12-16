@@ -5,43 +5,32 @@ import { capabilities } from "./capabilities.ts";
 import { compareWorkflows } from "./compare.ts";
 import { parseArgs } from "node:util";
 import { applyBindings, parseBind, type BindRecord } from "./bind.ts";
-import { defaultConfigPath, loadConfig } from "./config.ts";
-import {
-  answeredEnvelope,
-  unresolvedEnvelope,
-  type Envelope,
-  type EnvelopeContext,
-} from "./envelope.ts";
+import { defaultConfigPath } from "./config.ts";
+import { loadConfig } from "./config-file.ts";
+import { unresolvedEnvelope, type Envelope } from "./envelope.ts";
 import { DecideError, asDecideError, exitCodeFor } from "./errors.ts";
-import { evaluate } from "./execute.ts";
 import { runEvalFiles } from "./eval-files.ts";
-import {
-  canonicalJson,
-  defaultStateDir,
-  EXPECTED_OUTCOMES,
-  fileRecorder,
-  logEntryFor,
-  sha256Hex,
-  type ExpectedOutcome,
-  type LogEntry,
-  type Recorder,
-} from "./log.ts";
+import { defaultStateDir, fileRecorder } from "./file-recorder.ts";
+import { EXPECTED_OUTCOMES, logEntryFor, type ExpectedOutcome, type LogEntry, type Recorder } from "./log.ts";
 import {
   configExtractRouter,
   configRouter,
   type ExtractRouteResolver,
-  type Route,
   type RouteRequest,
   type RouteResolver,
-  type ShadowRoute,
 } from "./route.ts";
+import { validateExtractForClairic, validateExtractRequest } from "./providers/clairic.ts";
 import {
-  validateExtractForClairic,
-  validateExtractRequest,
-  type ExtractRequest,
-} from "./providers/clairic.ts";
-import { ruleEvaluations, escalationsFor, loadSetFile, profileFor, validateSetState, type QuestionSet } from "./sets.ts";
-import type { NativeRequest } from "./types.ts";
+  evalPacket,
+  extractPacket,
+  restoreBindingFiles,
+  setInfo,
+  unresolvedExtractEnvelope,
+  type EvalPacketResult,
+} from "./service.ts";
+import { loadSetFile, readSetSources, type SetSources } from "./set-file.ts";
+import { validateSetState } from "./sets.ts";
+import { randomUUIDv7 } from "./uuid.ts";
 import { parseRequestText, validateForProvider, validateRequest, validateSetBody } from "./validate.ts";
 import { VERSION } from "./version.ts";
 
@@ -198,6 +187,9 @@ function parseEvalOptions(argv: readonly string[]): EvalOptions {
       throw new DecideError("invalid_input", `--deadline-ms must be an integer from 1 to ${MAX_DEADLINE_MS}`);
     }
   }
+  if (values.capture === true && values["dry-run"] === true) {
+    throw new DecideError("invalid_input", "--capture cannot be combined with --dry-run; a dry run stores nothing");
+  }
   return {
     ...routingFrom(values),
     ...optional("setFile", values["set-file"] as string | undefined),
@@ -242,154 +234,41 @@ async function readRequestBytes(file: string | undefined, deps: CliDeps): Promis
   }
 }
 
-/** Mutable context filled in as the call progresses, so failures report what was known. */
-type Progress = {
-  readonly decisionId: string;
-  route: Route | null;
-  bindings: readonly BindRecord[];
-  warnings: string[];
-  request: NativeRequest | null;
-  set: QuestionSet | null;
-  capture: boolean;
-  /** Shadow evaluations still running; logged with role "shadow", never returned. */
-  shadowRuns: Promise<Envelope>[];
+/** The packet for one `decide eval` call, with everything read from disk resolved locally. */
+type LocalPacket = {
+  readonly options: EvalOptions;
+  readonly body: unknown;
+  readonly records: readonly BindRecord[];
+  readonly sources: SetSources | undefined;
 };
 
-/** Add a set's outcome, shadow flag, and escalations to an answered envelope. */
-function withSetOutcome(answered: Envelope, set: QuestionSet, providerName: string, model: string): Envelope {
-  const profile = profileFor(set, providerName, model);
-  const escalations = escalationsFor(set, answered.answers, profile);
-  return {
-    ...answered,
-    outcome: escalations.length > 0 ? "escalate" : "proceed",
-    // Uncalibrated profiles run in shadow mode.
-    shadow: !profile.calibrated,
-    set: setInfo(set),
-    threshold_profile: { id: profile.id, calibrated: profile.calibrated },
-    escalations,
-    rule_evaluations: ruleEvaluations(set, answered.answers, profile),
-  };
-}
-
-/** Run one shadow provider on the same request. Its failures stay inside its own envelope. */
-async function shadowRun(
-  decisionId: string,
-  shadow: ShadowRoute,
-  org: string,
-  set: QuestionSet,
-  request: NativeRequest,
-  bindings: readonly BindRecord[],
-  deadlineMs: number,
-  now: () => number,
-): Promise<Envelope> {
-  const started = now();
-  const context = (model: string): EnvelopeContext => ({
-    decisionId,
-    org,
-    provider: shadow.name,
-    model,
-    bindings,
-    warnings: [],
-    timingMs: Math.round(now() - started),
-  });
-  try {
-    const provider = await shadow.create();
-    const result = await evaluate(request, provider, { model: shadow.model, deadlineMs });
-    return withSetOutcome(answeredEnvelope(context(result.model), result.answers, result.usage), set, shadow.name, result.model);
-  } catch (thrown) {
-    return { ...unresolvedEnvelope(context(shadow.model), asDecideError(thrown)), set: setInfo(set) };
-  }
-}
-
-function setInfo(set: QuestionSet | null): Envelope["set"] {
-  return set === null ? null : { name: set.name, version: set.version, digest: set.digest };
-}
-
-function contextOf(progress: Progress, started: number, now: () => number): EnvelopeContext {
-  return {
-    decisionId: progress.decisionId,
-    org: progress.route?.org ?? null,
-    provider: progress.route?.provider.name ?? null,
-    model: progress.route?.model ?? null,
-    bindings: progress.bindings,
-    warnings: progress.warnings,
-    timingMs: Math.round(now() - started),
-  };
-}
-
-async function judge(argv: readonly string[], deps: CliDeps, progress: Progress, started: number): Promise<Envelope> {
-  const options = parseEvalOptions(argv);
-  progress.capture = options.capture;
-  const raw = parseRequestText(decodeRequest(await readRequestBytes(options.request, deps)));
-  const binds = options.binds.map(parseBind);
-  let body = raw;
-  if (binds.length > 0) {
-    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-      throw new DecideError("invalid_input", "request must be a JSON object");
-    }
-    const bound = await applyBindings((raw as Record<string, unknown>).state, binds, deps.readFile);
-    progress.bindings = bound.records;
-    body = { ...(raw as Record<string, unknown>), state: bound.state };
-  }
-  let request: NativeRequest;
-  if (options.setFile !== undefined) {
-    const set = await loadSetFile(options.setFile, textReader(deps));
-    progress.set = set;
-    request = { kind: "native", state: validateSetState(set, validateSetBody(body)), questions: set.questions };
-  } else {
-    request = parseNativeRequest(body);
-  }
-  progress.request = request;
-  const resolve = await deps.loadRouter(options.config);
-  const route = await resolve(routeRequest(options, deps.cwd));
-  progress.route = route;
-  if (options.dryRun) {
-    validateForProvider(request, route.provider.name, route.provider.limits);
-    progress.warnings.push("dry_run: no provider call was made");
-    return { ...answeredEnvelope(contextOf(progress, started, deps.now), {}, null), set: setInfo(progress.set),
-      validation: { checked: ["request_schema", "set_state_if_applicable", "bindings", "configured_route", "documented_provider_bounds"], not_checked: ["provider_acceptance", "authentication_validity", "model_availability", "semantic_correctness", "undocumented_limits"] } };
-  }
-  const set = progress.set;
-  if (set !== null) {
-    // Shadows start alongside the primary call, so they add no latency unless slower.
-    progress.shadowRuns = (route.shadows ?? []).map((shadow) =>
-      shadowRun(progress.decisionId, shadow, route.org, set, request, progress.bindings, options.deadlineMs, deps.now),
-    );
-  }
-  const result = await evaluate(request, route.provider, { model: route.model, deadlineMs: options.deadlineMs });
-  const answered = answeredEnvelope(
-    { ...contextOf(progress, started, deps.now), model: result.model },
-    result.answers,
-    result.usage,
-  );
-  return set === null ? answered : withSetOutcome(answered, set, route.provider.name, result.model);
-}
-
-function requestDigest(request: NativeRequest | null): string | null {
-  return request === null ? null : sha256Hex(canonicalJson({ state: request.state, questions: request.questions }));
+/** A route resolver that loads the config only when the packet first needs a route. */
+function lazyRouter(load: () => Promise<RouteResolver>): RouteResolver {
+  return async (request) => (await load())(request);
 }
 
 /** Logging never changes the judgment; a failure only adds a warning. */
-async function record(envelope: Envelope, progress: Progress, deps: CliDeps): Promise<Envelope> {
+async function record(
+  envelope: Envelope,
+  logEntries: readonly LogEntry[],
+  capture: { readonly request: EvalPacketResult["request"] } | null,
+  deps: CliDeps,
+): Promise<Envelope> {
   const warnings = [...envelope.warnings];
   const now = deps.clock();
-  try {
-    await deps.recorder.log(logEntryFor(envelope, requestDigest(progress.request), now));
-  } catch (error) {
-    warnings.push(`log_unavailable: ${error instanceof Error ? error.message : String(error)}`);
-  }
-  for (const shadow of await Promise.all(progress.shadowRuns)) {
+  for (const [index, entry] of logEntries.entries()) {
     try {
-      await deps.recorder.log(logEntryFor(shadow, requestDigest(progress.request), now, "shadow"));
+      await deps.recorder.log(entry);
     } catch (error) {
-      warnings.push(`shadow_log_unavailable: ${error instanceof Error ? error.message : String(error)}`);
+      const prefix = index === 0 ? "log_unavailable" : "shadow_log_unavailable";
+      warnings.push(`${prefix}: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
-  if (progress.capture && progress.request !== null) {
+  if (capture !== null && capture.request !== null) {
     try {
       const path = await deps.recorder.capture(
         envelope.org,
-        { request: { state: progress.request.state, questions: progress.request.questions }, envelope },
+        { request: { state: capture.request.state, questions: capture.request.questions }, envelope },
         now,
       );
       deps.writeError(`decide: captured to ${path}\n`);
@@ -402,26 +281,66 @@ async function record(envelope: Envelope, progress: Progress, deps: CliDeps): Pr
 
 async function runEval(argv: readonly string[], deps: CliDeps): Promise<{ envelope: Envelope; code: number }> {
   const started = deps.now();
-  const progress: Progress = {
-    decisionId: deps.newId(),
-    route: null,
-    bindings: [],
-    warnings: [],
-    request: null,
-    set: null,
-    capture: false,
-    shadowRuns: [],
-  };
-  let envelope: Envelope;
-  let code = 0;
+  const decisionId = deps.newId();
+  let records: readonly BindRecord[] = [];
+  let local: LocalPacket;
   try {
-    envelope = await judge(argv, deps, progress, started);
+    const options = parseEvalOptions(argv);
+    const raw = parseRequestText(decodeRequest(await readRequestBytes(options.request, deps)));
+    const binds = options.binds.map(parseBind);
+    let body = raw;
+    if (binds.length > 0) {
+      if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+        throw new DecideError("invalid_input", "request must be a JSON object");
+      }
+      const bound = await applyBindings((raw as Record<string, unknown>).state, binds, deps.readFile);
+      records = bound.records;
+      body = { ...(raw as Record<string, unknown>), state: bound.state };
+    }
+    const sources = options.setFile === undefined ? undefined : await readSetSources(options.setFile, textReader(deps));
+    local = { options, body, records, sources };
   } catch (thrown) {
+    // Failures while reading local inputs: nothing was routed or evaluated.
     const error = asDecideError(thrown);
-    envelope = { ...unresolvedEnvelope(contextOf(progress, started, deps.now), error), set: setInfo(progress.set) };
-    code = exitCodeFor(error.category);
+    const envelope: Envelope = {
+      ...unresolvedEnvelope(
+        { decisionId, org: null, provider: null, model: null, bindings: records, warnings: [], timingMs: Math.round(deps.now() - started) },
+        error,
+      ),
+      set: null,
+      request_sha256: null,
+    };
+    const loggedAt = deps.clock();
+    return { envelope: await record(envelope, [logEntryFor(envelope, null, loggedAt)], null, deps), code: exitCodeFor(error.category) };
   }
-  return { envelope: await record({ ...envelope, request_sha256: requestDigest(progress.request) }, progress, deps), code };
+  const { options, body, sources } = local;
+  const packet = await evalPacket(
+    {
+      request: body,
+      ...(sources === undefined ? {} : { set_toml: sources.setToml, profiles_toml: sources.profilesToml }),
+      bindings_meta: records.map(({ path, sha256, bytes }) => ({ path, sha256, bytes })),
+      ...optional("org", options.org),
+      ...optional("provider", options.provider),
+      ...optional("model", options.model),
+      deadline_ms: options.deadlineMs,
+      dry_run: options.dryRun,
+    },
+    {
+      resolve: lazyRouter(() => deps.loadRouter(options.config)),
+      cwd: deps.cwd,
+      now: deps.now,
+      clock: deps.clock,
+      newId: () => decisionId,
+      startedAt: started,
+      ...(sources === undefined ? {} : { setLabels: sources.labels }),
+    },
+  );
+  const envelope: Envelope = restoreBindingFiles(packet.envelope, records);
+  const code = envelope.error === null ? 0 : exitCodeFor(envelope.error.category);
+  return {
+    envelope: await record(envelope, packet.logEntries, options.capture ? { request: packet.request } : null, deps),
+    code,
+  };
 }
 
 const DECISION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -555,11 +474,11 @@ async function runFeedback(argv: readonly string[], deps: CliDeps): Promise<numb
 async function runExtract(argv: readonly string[], deps: CliDeps): Promise<number> {
   const started = deps.now();
   const decisionId = deps.newId();
-  let org: string | null = null;
-  let model: string | null = null;
-  let requestSha: string | null = null;
+  let body: unknown;
+  let values: Record<string, unknown>;
+  let deadlineMs = DEFAULT_DEADLINE_MS;
   try {
-    const { values } = strictly(() =>
+    ({ values } = strictly(() =>
       parseArgs({
         args: [...argv],
         allowPositionals: false,
@@ -572,8 +491,7 @@ async function runExtract(argv: readonly string[], deps: CliDeps): Promise<numbe
           "dry-run": { type: "boolean", default: false },
         },
       }),
-    );
-    let deadlineMs = DEFAULT_DEADLINE_MS;
+    ));
     if (values["deadline-ms"] !== undefined) {
       deadlineMs = Number(values["deadline-ms"]);
       if (!Number.isInteger(deadlineMs) || deadlineMs < 1 || deadlineMs > MAX_DEADLINE_MS) {
@@ -581,7 +499,7 @@ async function runExtract(argv: readonly string[], deps: CliDeps): Promise<numbe
       }
     }
     const raw = parseRequestText(decodeRequest(await readRequestBytes(values.request as string | undefined, deps)));
-    let body = raw;
+    body = raw;
     if (values["state-file"] !== undefined) {
       if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
         throw new DecideError("invalid_input", "extract request must be a JSON object");
@@ -604,109 +522,47 @@ async function runExtract(argv: readonly string[], deps: CliDeps): Promise<numbe
       }
       body = { ...(raw as Record<string, unknown>), state: stateText };
     }
-    const request: ExtractRequest = validateExtractRequest(body);
-    requestSha = sha256Hex(
-      canonicalJson({
-        state: request.state,
-        fields: request.fields,
-        ...(request.reference_date === undefined ? {} : { reference_date: request.reference_date }),
-        ...(request.options === undefined ? {} : { options: request.options }),
-      }),
-    );
-    const loadExtract = deps.loadExtractRouter;
-    if (loadExtract === undefined) {
-      throw new DecideError("policy", "extract routing is not configured; no provider is available");
-    }
-    const options = routingFrom(values);
-    const resolve = await loadExtract(options.config);
-    const route = await resolve(routeRequest(options, deps.cwd));
-    org = route.org;
-    model = route.model;
-    validateExtractForClairic(request);
-    if (values["dry-run"] === true) {
-      deps.write(
-        `${JSON.stringify({
-          schema_version: CONTRACT_VERSION,
-          kind: "extract",
-          decision_id: decisionId,
-          org,
-          provider: "clairic",
-          model,
-          status: "answered",
-          answers: {},
-          truncated: false,
-          usage: null,
-          warnings: ["dry_run: no provider call was made"],
-          request_sha256: requestSha,
-          timing_ms: Math.round(deps.now() - started),
-          error: null,
-          validation: {
-            checked: ["extract_schema", "configured_route", "conservative_input_budget"],
-            not_checked: ["provider_acceptance", "authentication_validity", "model_availability", "semantic_correctness"],
-          },
-        })}\n`,
-      );
-      return 0;
-    }
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const deadline = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
-        controller.abort();
-        reject(new DecideError("deadline", `no answer within ${deadlineMs} ms`, { outcomeUnknown: true }));
-      }, deadlineMs);
-    });
-    let result;
-    try {
-      result = await Promise.race([
-        route.client.extract(request, { model: route.model, signal: controller.signal }),
-        deadline,
-      ]);
-    } finally {
-      clearTimeout(timer);
-    }
-    deps.write(
-      `${JSON.stringify({
-        schema_version: CONTRACT_VERSION,
-        kind: "extract",
-        decision_id: decisionId,
-        org,
-        provider: "clairic",
-        model: result.model,
-        status: "answered",
-        answers: result.answers,
-        truncated: result.truncated,
-        usage: result.usage,
-        warnings: result.warnings,
-        request_sha256: requestSha,
-        timing_ms: Math.round(deps.now() - started),
-        error: null,
-      })}\n`,
-    );
-    return 0;
   } catch (thrown) {
     const error = asDecideError(thrown);
-    deps.write(
-      `${JSON.stringify({
-        schema_version: CONTRACT_VERSION,
-        kind: "extract",
-        decision_id: decisionId,
-        org,
-        provider: org === null ? null : "clairic",
-        model,
-        status: "unresolved",
-        answers: {},
-        truncated: false,
-        usage: null,
-        warnings: [],
-        request_sha256: requestSha,
-        timing_ms: Math.round(deps.now() - started),
-        error: { category: error.category, message: error.message, outcome_unknown: error.outcomeUnknown },
-      })}\n`,
+    const envelope = unresolvedExtractEnvelope(
+      { decisionId, org: null, model: null, requestSha256: null, timingMs: Math.round(deps.now() - started) },
+      error,
     );
+    deps.write(`${JSON.stringify(envelope)}\n`);
     deps.writeError(`decide: ${error.category}: ${error.message}\n`);
     return exitCodeFor(error.category);
   }
+  const options = routingFrom(values);
+  const loadExtract = deps.loadExtractRouter;
+  const { envelope } = await extractPacket(
+    {
+      request: body,
+      ...optional("org", options.org),
+      ...optional("provider", options.provider),
+      ...optional("model", options.model),
+      deadline_ms: deadlineMs,
+      dry_run: values["dry-run"] === true,
+    },
+    {
+      resolveExtract: async (request) => {
+        if (loadExtract === undefined) {
+          throw new DecideError("policy", "extract routing is not configured; no provider is available");
+        }
+        return (await loadExtract(options.config))(request);
+      },
+      cwd: deps.cwd,
+      now: deps.now,
+      clock: deps.clock,
+      newId: () => decisionId,
+      startedAt: started,
+    },
+  );
+  deps.write(`${JSON.stringify(envelope)}\n`);
+  if (envelope.error !== null) {
+    deps.writeError(`decide: ${envelope.error.category}: ${envelope.error.message}\n`);
+    return exitCodeFor(envelope.error.category);
+  }
+  return 0;
 }
 
 async function runRoute(argv: readonly string[], deps: CliDeps): Promise<number> {
@@ -957,7 +813,7 @@ export function defaultDeps(): CliDeps {
     recorder: fileRecorder(defaultStateDir()),
     now: () => performance.now(),
     clock: () => new Date(),
-    newId: () => Bun.randomUUIDv7(),
+    newId: () => randomUUIDv7(),
     cwd: process.cwd(),
   };
 }

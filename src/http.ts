@@ -61,9 +61,13 @@ function excerpt(text: string): string {
   return flat.length > MESSAGE_EXCERPT ? `${flat.slice(0, MESSAGE_EXCERPT)}…` : flat;
 }
 
-/** Map a non-2xx status to a category. */
-export function classifyStatus(status: number, text: string): DecideError {
-  const message = `HTTP ${status}${text === "" ? "" : `: ${excerpt(text)}`}`;
+/**
+ * Map a non-2xx status to a category. With `redactBody`, the message carries
+ * only the status, so an upstream error that echoes request text cannot leak
+ * it into logs.
+ */
+export function classifyStatus(status: number, text: string, redactBody = false): DecideError {
+  const message = `HTTP ${status}${text === "" || redactBody ? "" : `: ${excerpt(text)}`}`;
   if (status === 401 || status === 403) {
     return new DecideError("policy", `provider rejected the credentials (${message})`);
   }
@@ -90,6 +94,8 @@ export async function postJson(
     readonly body: unknown;
     readonly signal: AbortSignal;
     readonly fetchImpl?: typeof fetch;
+    /** Omit upstream response-body excerpts from error messages (hosted runtimes). */
+    readonly redactErrorBody?: boolean;
   },
 ): Promise<JsonResponse> {
   const fetchImpl = options.fetchImpl ?? fetch;
@@ -122,7 +128,7 @@ export async function postJson(
         });
   }
   if (response.status < 200 || response.status > 299) {
-    throw classifyStatus(response.status, text);
+    throw classifyStatus(response.status, text, options.redactErrorBody === true);
   }
   try {
     return { status: response.status, body: JSON.parse(text) as unknown, text };

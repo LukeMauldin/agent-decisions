@@ -5,12 +5,11 @@ import { DecideError } from "../src/errors.ts";
 import {
   buildSet,
   escalationsFor,
-  loadSetFile,
   profileFor,
-  profilesPathFor,
   validateSetState,
   type QuestionSet,
 } from "../src/sets.ts";
+import { loadSetFile, profilesPathFor } from "../src/set-file.ts";
 import type { ProviderAnswer } from "../src/types.ts";
 import rawProfiles from "./fixtures/claim-check/profiles.toml";
 import rawSet from "./fixtures/claim-check/set.toml";

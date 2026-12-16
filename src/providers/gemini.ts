@@ -81,11 +81,18 @@ export class GeminiProvider implements Provider {
   private readonly key: string;
   private readonly url: string;
   private readonly fetchImpl: typeof fetch | undefined;
+  private readonly redactErrorBody: boolean;
 
-  constructor(options: { readonly key: string; readonly url?: string; readonly fetchImpl?: typeof fetch }) {
+  constructor(options: {
+    readonly key: string;
+    readonly url?: string;
+    readonly fetchImpl?: typeof fetch;
+    readonly redactErrorBody?: boolean;
+  }) {
     this.key = options.key;
     this.url = options.url ?? GEMINI_URL;
     this.fetchImpl = options.fetchImpl;
+    this.redactErrorBody = options.redactErrorBody === true;
   }
 
   async evaluate(request: NativeRequest, context: ProviderCallContext): Promise<ProviderResult> {
@@ -104,6 +111,7 @@ export class GeminiProvider implements Provider {
       body: { model: context.model, input, questions },
       signal: context.signal,
       ...(this.fetchImpl === undefined ? {} : { fetchImpl: this.fetchImpl }),
+      ...(this.redactErrorBody ? { redactErrorBody: true } : {}),
     });
     if (!isRecord(response.body)) throw bad("Gemini Decisions response must be a JSON object");
     return {

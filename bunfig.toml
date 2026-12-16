@@ -1,0 +1,3 @@
+# tests-node/ holds Node.js-only tests (node --test); keep Bun on tests/.
+[test]
+root = "./tests"

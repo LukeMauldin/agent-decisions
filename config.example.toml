@@ -31,3 +31,12 @@ key_file = "~/.config/agent-decisions/keys/work-typesafe.key"
 [orgs.work.providers.openai]
 model = "gpt-6-luna"
 key_file = "~/.config/agent-decisions/keys/work-openai.key"
+
+# A remote organization: `decide` resolves files locally and sends packets to a
+# hosted decisions service. It holds no provider keys, so it must not have
+# [orgs.<name>.providers.*]. http:// is accepted only for 127.0.0.1/localhost.
+# [orgs.hosted]
+# mode = "remote"
+# url = "https://decisions.example.com"
+# token_file = "~/.config/agent-decisions/tokens/hosted/token.json"  # optional; this is the default
+# paths = ["~/projects/hosted-org"]

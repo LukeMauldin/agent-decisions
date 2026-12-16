@@ -1,11 +1,8 @@
-import { homedir } from "node:os";
+import { readFile } from "node:fs/promises";
 import { DecideError } from "./errors.ts";
+import { expandHome } from "./home.ts";
 
-/** Expand a leading "~/" (Bun does not). */
-export function expandHome(path: string, home: string = homedir()): string {
-  if (path === "~") return home;
-  return path.startsWith("~/") ? `${home}${path.slice(1)}` : path;
-}
+export { expandHome };
 
 /**
  * Read an API key from a file, trimming surrounding whitespace. The key is
@@ -13,7 +10,7 @@ export function expandHome(path: string, home: string = homedir()): string {
  */
 export async function readKeyFile(
   path: string,
-  readText: (path: string) => Promise<string> = (p) => Bun.file(p).text(),
+  readText: (path: string) => Promise<string> = (p) => readFile(p, "utf8"),
 ): Promise<string> {
   const resolved = expandHome(path);
   let text: string;

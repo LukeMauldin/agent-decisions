@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { canonicalJson, fileRecorder, parseJsonl, pruneOld, ROTATE_BYTES, UNROUTED, type LogEntry } from "../src/log.ts";
+import { fileRecorder, parseJsonl, pruneOld, ROTATE_BYTES, UNROUTED } from "../src/file-recorder.ts";
+import { canonicalJson, type LogEntry } from "../src/log.ts";
 
 let dir: string;
 

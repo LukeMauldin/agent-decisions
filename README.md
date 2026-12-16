@@ -47,6 +47,12 @@ Supported environment variables:
 - `DECIDE_STATE_DIR` — override the decision log and feedback directory (defaults to `~/.local/state/agent-decisions`).
 - `DECIDE_API_KEY_<ORG>_<PROVIDER>` — optional per-org/provider API key override (takes precedence over `key_file`; hyphens in `<ORG>` become underscores).
 
+An organization may instead set `mode = "remote"` with a `url` (https, or http on `127.0.0.1`/`localhost` for local tests), an optional `token_file` (default `~/.config/agent-decisions/tokens/<org>/token.json`), and `paths`. A remote organization must not also configure providers; local and remote organizations can share one config file. `--capture` cannot be combined with `--dry-run` (exit 2).
+
+## Library: `agent-decisions/core`
+
+`agent-decisions/core` (`src/core.ts`) is the filesystem-free, Bun-free API for hosted services. It runs on Bun and on Node.js 26 with type stripping and has no runtime dependencies. Build a `Config` in memory, route with `configRouter(config, { env, readKey, http: { redactErrorBody: true } })` (the default `readKey` fails closed with `policy: missing provider secret`), call `evalPacket` or `extractPacket` with set TOML text and binding metadata, and render evaluation envelopes with `publicEnvelope`. `tests/core-guard.test.ts` rejects any `Bun` global or `node:fs` import reachable from the module, and `bun run test:node` runs its Node.js tests.
+
 ## Calibration
 
 `decide compare --request STUDY.json` evaluates recorded binary judges, reviewer, and cascade results offline, separately by cohort. Missing review outcomes stay unknown.
@@ -60,6 +66,7 @@ Requires Bun (`mise.toml` pins the tested version). If you use `mise`, run `mise
 ```sh
 bun install
 bun run check
+bun run test:node   # Node.js 26.14.0
 bun run build
 ```
 

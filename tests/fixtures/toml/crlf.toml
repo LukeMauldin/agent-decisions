@@ -1,0 +1,5 @@
+key = "crlf"
+other = """line one
+line two"""
+[t]
+v = 1

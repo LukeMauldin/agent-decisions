@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { normalizeAnswers } from "../src/answers.ts";
 import type { FeedbackEntry, LogEntry } from "../src/log.ts";
-import { loadSetFile } from "../src/sets.ts";
+import { loadSetFile } from "../src/set-file.ts";
 import type { ProviderAnswer } from "../src/types.ts";
 import { profileOf } from "../scripts/calibrate.ts";
 import { labelCalls, realTally } from "../scripts/retune.ts";

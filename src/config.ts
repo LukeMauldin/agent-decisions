@@ -1,6 +1,7 @@
 import { homedir } from "node:os";
 import { DecideError } from "./errors.ts";
-import { expandHome } from "./keys.ts";
+import { expandHome } from "./home.ts";
+import { parseToml } from "./toml.ts";
 
 export const EVAL_PROVIDER_NAMES = ["jev", "clef", "openai", "gemini"] as const;
 export type EvalProviderName = (typeof EVAL_PROVIDER_NAMES)[number];
@@ -17,8 +18,11 @@ export type ProviderConfig = {
   readonly paidTier?: boolean;
 };
 
+/** An organization whose providers `decide` calls directly (the default). */
 export type OrgConfig = {
   readonly name: string;
+  /** Absent means "local"; parseConfig never sets it, so existing callers see no change. */
+  readonly mode?: "local";
   readonly defaultProvider?: EvalProviderName;
   /** Providers also called on every question-set request, logged but never shown. */
   readonly shadowProviders: readonly EvalProviderName[];
@@ -27,9 +31,38 @@ export type OrgConfig = {
   readonly paths: readonly string[];
 };
 
-export type Config = {
-  readonly orgs: Readonly<Record<string, OrgConfig>>;
+/**
+ * An organization served by a hosted decisions service. `decide` resolves
+ * files locally and sends only the packet to `url`; it holds no provider keys.
+ */
+export type RemoteOrgConfig = {
+  readonly name: string;
+  readonly mode: "remote";
+  /** Service base URL without a trailing slash: https, or http on 127.0.0.1/localhost for local tests. */
+  readonly url: string;
+  /** Home-expanded OAuth token file (default ~/.config/agent-decisions/tokens/<org>/token.json). */
+  readonly tokenFile: string;
+  /** Home-expanded directory prefixes. */
+  readonly paths: readonly string[];
 };
+
+export type AnyOrgConfig = OrgConfig | RemoteOrgConfig;
+
+export type Config = {
+  /** Local organizations. */
+  readonly orgs: Readonly<Record<string, OrgConfig>>;
+  /** Remote organizations; absent or empty when none are configured. Names never repeat across both maps. */
+  readonly remoteOrgs?: Readonly<Record<string, RemoteOrgConfig>>;
+};
+
+export function isRemoteOrg(org: AnyOrgConfig): org is RemoteOrgConfig {
+  return org.mode === "remote";
+}
+
+/** Default token file for a remote organization, before home expansion. */
+export function defaultTokenFile(org: string): string {
+  return `~/.config/agent-decisions/tokens/${org}/token.json`;
+}
 
 const ORG_NAME = /^[a-z][a-z0-9_-]*$/;
 
@@ -106,9 +139,60 @@ function parseProvider(where: string, name: ProviderName, raw: Record<string, un
   return config;
 }
 
-function parseOrg(name: string, raw: unknown): OrgConfig {
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost"]);
+
+/** Validate a remote service URL and return it without a trailing slash. */
+export function parseRemoteUrl(where: string, value: unknown): string {
+  const raw = text(where, value);
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw configError(`${where} must be an absolute URL`);
+  }
+  if (url.protocol === "http:") {
+    if (!LOOPBACK_HOSTS.has(url.hostname)) {
+      throw configError(`${where} must use https:// (http:// is allowed only for 127.0.0.1 and localhost)`);
+    }
+  } else if (url.protocol !== "https:") {
+    throw configError(`${where} must use https://`);
+  }
+  if (url.username !== "" || url.password !== "") throw configError(`${where} must not contain credentials`);
+  if (url.search !== "" || url.hash !== "") throw configError(`${where} must not contain a query or fragment`);
+  return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
+}
+
+const LOCAL_ONLY_KEYS = ["provider", "model", "key_file", "account_id", "paid_tier", "default_provider", "providers", "shadow_providers"];
+
+function parseRemoteOrg(name: string, where: string, raw: Record<string, unknown>): RemoteOrgConfig {
+  const mixed = LOCAL_ONLY_KEYS.filter((key) => Object.hasOwn(raw, key));
+  if (mixed.length > 0) {
+    throw configError(`${where}: mode = "remote" cannot be combined with local provider settings (${mixed.join(", ")})`);
+  }
+  onlyKeys(where, raw, ["mode", "url", "token_file", "paths"]);
+  return {
+    name,
+    mode: "remote",
+    url: parseRemoteUrl(`${where}.url`, raw.url),
+    tokenFile: expandHome(raw.token_file === undefined ? defaultTokenFile(name) : text(`${where}.token_file`, raw.token_file)),
+    paths: textList(`${where}.paths`, raw.paths).map((path) => expandHome(path)),
+  };
+}
+
+function parseAnyOrg(name: string, raw: unknown): AnyOrgConfig {
   const where = `orgs.${name}`;
   if (!ORG_NAME.test(name)) throw configError(`${where}: company names must match ${ORG_NAME.source}`);
+  if (!isRecord(raw)) throw configError(`${where} must be a table`);
+  if (raw.mode !== undefined && raw.mode !== "local" && raw.mode !== "remote") {
+    throw configError(`${where}.mode must be "local" or "remote"`);
+  }
+  if (raw.mode === "remote") return parseRemoteOrg(name, where, raw);
+  const { mode: _mode, ...local } = raw;
+  return parseOrg(name, local);
+}
+
+function parseOrg(name: string, raw: unknown): OrgConfig {
+  const where = `orgs.${name}`;
   if (!isRecord(raw)) throw configError(`${where} must be a table`);
   const common = ["paths"];
   const paths = textList(`${where}.paths`, raw.paths).map((path) => expandHome(path));
@@ -161,7 +245,7 @@ function parseOrg(name: string, raw: unknown): OrgConfig {
 export function parseConfig(source: string): Config {
   let raw: unknown;
   try {
-    raw = Bun.TOML.parse(source);
+    raw = parseToml(source);
   } catch (error) {
     throw new DecideError("policy", "config: not valid TOML", { cause: error });
   }
@@ -172,18 +256,23 @@ export function parseConfig(source: string): Config {
   onlyKeys("config", raw, ["orgs"]);
   if (!isRecord(raw.orgs) || Object.keys(raw.orgs).length === 0) throw configError("needs at least one [orgs.<name>]");
   const orgs: Record<string, OrgConfig> = {};
+  const remoteOrgs: Record<string, RemoteOrgConfig> = {};
   for (const [name, value] of Object.entries(raw.orgs)) {
-    orgs[name] = parseOrg(name, value);
+    const org = parseAnyOrg(name, value);
+    if (isRemoteOrg(org)) remoteOrgs[name] = org;
+    else orgs[name] = org;
   }
-  return { orgs };
+  return Object.keys(remoteOrgs).length === 0 ? { orgs } : { orgs, remoteOrgs };
 }
 
-export async function loadConfig(path: string): Promise<Config> {
-  let source: string;
-  try {
-    source = await Bun.file(path).text();
-  } catch (error) {
-    throw new DecideError("policy", `config: cannot read ${path}`, { cause: error });
-  }
-  return parseConfig(source);
+/** Every configured organization, local and remote. */
+export function allOrgs(config: Config): readonly AnyOrgConfig[] {
+  return [...Object.values(config.orgs), ...Object.values(config.remoteOrgs ?? {})];
+}
+
+/** Look up an organization by name in either map. */
+export function orgNamed(config: Config, name: string): AnyOrgConfig | undefined {
+  if (Object.hasOwn(config.orgs, name)) return config.orgs[name];
+  const remote = config.remoteOrgs ?? {};
+  return Object.hasOwn(remote, name) ? remote[name] : undefined;
 }

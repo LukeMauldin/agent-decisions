@@ -1,3 +1,4 @@
-import { version } from "../package.json" with { type: "json" };
+import pkg from "../package.json" with { type: "json" };
 
-export const VERSION: string = version;
+/** Default import: Node.js JSON modules expose only a default export. */
+export const VERSION: string = pkg.version;

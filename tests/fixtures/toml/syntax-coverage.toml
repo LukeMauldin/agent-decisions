@@ -1,0 +1,91 @@
+# Every TOML construct the portable parser supports, for parity with Bun.TOML.parse.
+title = "coverage"   # trailing comment
+"quoted key" = 'literal value with "quotes" and \backslashes'
+'literal key' = "basic \"escaped\" \\ \t tab \u00e9 \U0001F600"
+bare-key_1 = true
+off = false
+dotted.child.leaf = 1
+dotted.child.other = -2
+site."google.com" = true
+
+integers = [0, +7, -7, 1_000, 0xDEAD_beef, 0o755, 0b1101]
+floats = [3.14, -0.5, 1e6, 6.02e+23, 1E-3, 1_000.5, -0.0]
+special = [inf, -inf, +inf]
+mixed = [ "a", 1, 2.5, true, [ "nested", [ 3 ] ], { inline = "table" } ]
+multiline_array = [
+  "one",   # comment inside an array
+  "two",
+
+  "three", # trailing comma below
+]
+empty_array = []
+empty_inline = {}
+inline = { a = 1, b.c = "dotted inside", d = [1, 2] }
+
+basic_multi = """
+Roses are red
+Violets are blue"""
+trimmed = """\
+    The quick brown \
+    fox jumps over \
+    the lazy dog.\
+    """
+quotes_inside = """Here are two quotation marks: "". Simple enough."""
+ending_quotes = """She said "hello"."""""
+literal_multi = '''
+The first newline is
+trimmed in raw strings.
+   All other whitespace
+   is preserved. \n stays literal
+'''
+literal_quotes = '''Here are fifteen quotation marks: """""""""""""""'''
+crlf_free = "plain"
+
+[table]
+key = "value"
+
+[table.sub]
+deep = 0.25
+
+[a.b.c]
+x = 1
+
+[a]
+y = 2
+
+[fruit]
+apple.color = "red"
+apple.taste.sweet = true
+
+[fruit.apple.texture]
+smooth = true
+
+[[products]]
+name = "Hammer"
+sku = 738594937
+
+[[products]]
+
+[[products]]
+name = "Nail"
+sku = 284758393
+color = "gray"
+
+[[fruits]]
+name = "apple"
+
+[fruits.physical]
+color = "red"
+shape = "round"
+
+[[fruits.varieties]]
+name = "red delicious"
+
+[[fruits.varieties]]
+name = "granny smith"
+
+[[fruits]]
+name = "banana"
+
+[[fruits.varieties]]
+name = "plantain"

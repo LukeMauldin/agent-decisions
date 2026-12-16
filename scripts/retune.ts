@@ -22,7 +22,8 @@
 import { readdir, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { defaultStateDir, parseJsonl, type FeedbackEntry, type LogEntry } from "../src/log.ts";
+import { defaultStateDir, parseJsonl } from "../src/file-recorder.ts";
+import type { FeedbackEntry, LogEntry } from "../src/log.ts";
 import { escalationsFor, profileFor, type Profile, type QuestionSet } from "../src/sets.ts";
 import { currentRecords, grid, profileOf, readRecords, tally, thresholdNames } from "./calibrate.ts";
 import { loadSuite, servesCase, type Suite } from "./suite.ts";

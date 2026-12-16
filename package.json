@@ -1,6 +1,6 @@
 {
   "name": "agent-decisions",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "description": "Problem-agnostic CLI for System One decision models and typed extraction",
   "license": "MIT",
   "repository": {
@@ -11,6 +11,10 @@
     "bun": ">=1.4.5"
   },
   "type": "module",
+  "exports": {
+    ".": "./src/cli.ts",
+    "./core": "./src/core.ts"
+  },
   "bin": {
     "decide": "src/cli.ts"
   },
@@ -18,7 +22,8 @@
     "test": "bun test",
     "typecheck": "tsc --noEmit",
     "build": "bun build --compile --minify --bytecode --no-compile-autoload-dotenv --no-compile-autoload-bunfig --reject-unresolved --no-deprecated-namespace-object-setters --compile-exec-argv=\"--disallow-code-generation-from-strings=strict\" src/cli.ts --outfile dist/decide",
-    "check": "bun run typecheck && bun test"
+    "check": "bun run typecheck && bun test",
+    "test:node": "node --test \"tests-node/**/*.test.ts\""
   },
   "devDependencies": {
     "@types/bun": "1.4.5",

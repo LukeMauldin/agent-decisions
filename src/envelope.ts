@@ -1,4 +1,4 @@
-import type { BindRecord } from "./bind.ts";
+import type { BindingMeta } from "./bind.ts";
 import type { DecideError, ErrorCategory } from "./errors.ts";
 import type { RuleEvaluation } from "./sets.ts";
 import type { Answer, Usage } from "./types.ts";
@@ -25,7 +25,8 @@ export type Envelope = {
   readonly set: { readonly name: string; readonly version: number; readonly digest: string } | null;
   readonly threshold_profile: { readonly id: string; readonly calibrated: boolean } | null;
   readonly escalations: readonly { readonly question: string; readonly reason: string }[];
-  readonly bindings: readonly BindRecord[];
+  /** BindRecord (with file) in CLI output; BindingMeta only when produced by a hosted service. */
+  readonly bindings: readonly BindingMeta[];
   readonly timing_ms: number;
   readonly usage: Usage | null;
   readonly warnings: readonly string[];
@@ -39,7 +40,8 @@ export type EnvelopeContext = {
   readonly org: string | null;
   readonly provider: string | null;
   readonly model: string | null;
-  readonly bindings: readonly BindRecord[];
+  /** BindRecord (with file) in CLI output; BindingMeta only when produced by a hosted service. */
+  readonly bindings: readonly BindingMeta[];
   readonly warnings: readonly string[];
   readonly timingMs: number;
 };

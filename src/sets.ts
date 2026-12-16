@@ -1,6 +1,6 @@
-import { dirname, join } from "node:path";
 import { DecideError } from "./errors.ts";
 import { canonicalJson, sha256Hex } from "./log.ts";
+import { parseToml } from "./toml.ts";
 import type { Answer, Questions, State } from "./types.ts";
 import { validateQuestions } from "./validate.ts";
 
@@ -174,36 +174,31 @@ export function buildSet(rawSet: unknown, rawProfiles: unknown): QuestionSet {
   };
 }
 
-/** The profiles file that belongs to a set file. */
-export function profilesPathFor(setFile: string): string {
-  return join(dirname(setFile), "profiles.toml");
-}
+/** Names used for the two set sources in error messages. */
+export type SetSourceLabels = { readonly set: string; readonly profiles: string };
 
-async function readToml(path: string, readText: (path: string) => Promise<string>): Promise<unknown> {
-  let text: string;
+export const DEFAULT_SET_LABELS: SetSourceLabels = { set: "set.toml", profiles: "profiles.toml" };
+
+/** Parse one TOML source of a set; a syntax error is invalid input naming the source. */
+export function parseSetSource(text: string, label: string): unknown {
   try {
-    text = await readText(path);
+    return parseToml(text);
   } catch (error) {
-    throw new DecideError("invalid_input", `cannot read ${path}`, { cause: error });
-  }
-  try {
-    return Bun.TOML.parse(text);
-  } catch (error) {
-    throw new DecideError("invalid_input", `${path} is not valid TOML`, { cause: error });
+    throw new DecideError("invalid_input", `${label} is not valid TOML`, { cause: error });
   }
 }
 
-/** Load a set file and the profiles.toml beside it. */
-export async function loadSetFile(
-  setFile: string,
-  readText: (path: string) => Promise<string> = (path) => Bun.file(path).text(),
-): Promise<QuestionSet> {
-  const rawSet = await readToml(setFile, readText);
-  const rawProfiles = await readToml(profilesPathFor(setFile), readText);
+/**
+ * Build a set from the text of set.toml and profiles.toml, with no filesystem
+ * access. Errors name the sources by `labels` (file paths in the CLI).
+ */
+export function parseSetToml(setToml: string, profilesToml: string, labels: SetSourceLabels = DEFAULT_SET_LABELS): QuestionSet {
+  const rawSet = parseSetSource(setToml, labels.set);
+  const rawProfiles = parseSetSource(profilesToml, labels.profiles);
   try {
     return buildSet(rawSet, rawProfiles);
   } catch (error) {
-    if (error instanceof DecideError) throw new DecideError(error.category, `${setFile}: ${error.message}`, { cause: error });
+    if (error instanceof DecideError) throw new DecideError(error.category, `${labels.set}: ${error.message}`, { cause: error });
     throw error;
   }
 }

@@ -29,10 +29,14 @@ export function isClefModel(model: string): model is ClefModel {
 }
 
 /** Cloudflare wraps results as `{result, success, errors, messages}`. */
-function unwrap(body: unknown): Record<string, unknown> {
+function unwrap(body: unknown, redactErrorBody = false): Record<string, unknown> {
   if (!isRecord(body)) throw bad("Clef response must be a JSON object");
   if (body.success !== true) {
-    const errors = Array.isArray(body.errors) ? JSON.stringify(body.errors).slice(0, 300) : "no errors reported";
+    const errors = redactErrorBody
+      ? "details redacted"
+      : Array.isArray(body.errors)
+        ? JSON.stringify(body.errors).slice(0, 300)
+        : "no errors reported";
     throw bad(`Clef reported failure: ${errors}`);
   }
   if (!isRecord(body.result)) throw bad("Clef response has no result object");
@@ -46,12 +50,14 @@ export class ClefProvider implements Provider {
   private readonly accountId: string;
   private readonly url: ((model: ClefModel) => string) | undefined;
   private readonly fetchImpl: typeof fetch | undefined;
+  private readonly redactErrorBody: boolean;
 
   constructor(options: {
     readonly key: string;
     readonly accountId: string;
     readonly url?: (model: ClefModel) => string;
     readonly fetchImpl?: typeof fetch;
+    readonly redactErrorBody?: boolean;
   }) {
     if (!ACCOUNT_ID.test(options.accountId)) {
       throw new DecideError("policy", "Clef account_id must be 32 lowercase hex characters");
@@ -60,6 +66,7 @@ export class ClefProvider implements Provider {
     this.accountId = options.accountId;
     this.url = options.url;
     this.fetchImpl = options.fetchImpl;
+    this.redactErrorBody = options.redactErrorBody === true;
   }
 
   async evaluate(request: NativeRequest, context: ProviderCallContext): Promise<ProviderResult> {
@@ -73,8 +80,9 @@ export class ClefProvider implements Provider {
       body: { model: context.model, state: request.state, questions: request.questions },
       signal: context.signal,
       ...(this.fetchImpl === undefined ? {} : { fetchImpl: this.fetchImpl }),
+      ...(this.redactErrorBody ? { redactErrorBody: true } : {}),
     });
-    const result = unwrap(response.body);
+    const result = unwrap(response.body, this.redactErrorBody);
     return {
       answers: parseSystemOneAnswers(result.answers),
       model: typeof result.model === "string" ? result.model : context.model,
