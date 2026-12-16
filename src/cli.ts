@@ -97,6 +97,7 @@ feedback options:
   --id DECISION_ID    The decision_id from the eval envelope
   --expected proceed|escalate   What the call should have returned
   --note TEXT         Optional short note; never include personal data
+  --org ORG           Optional check that the logged decision belongs to ORG
   --question ID --label JSON --source TEXT --request-sha256 HASH
                       Record a per-question label (instead of --expected)
                       Label is boolean, option string, Score index, or null for unknown
@@ -434,6 +435,7 @@ async function runFeedback(argv: readonly string[], deps: CliDeps): Promise<numb
         strict: true,
         options: {
           id: { type: "string" },
+          org: { type: "string" },
           expected: { type: "string" },
           note: { type: "string" },
           question: { type: "string" },
@@ -446,6 +448,9 @@ async function runFeedback(argv: readonly string[], deps: CliDeps): Promise<numb
     const id = values.id;
     if (id === undefined || !DECISION_ID.test(id)) {
       throw new DecideError("invalid_input", "--id must be the decision_id from an eval envelope");
+    }
+    if (values.org !== undefined && values.org.trim() === "") {
+      throw new DecideError("invalid_input", "--org must be a non-empty string when supplied");
     }
     if (
       values.question !== undefined ||
@@ -477,6 +482,9 @@ async function runFeedback(argv: readonly string[], deps: CliDeps): Promise<numb
       if (primaries.length !== 1 || primaries[0]?.org === null)
         throw new DecideError("policy", "expected exactly one recorded primary decision");
       const record = primaries[0] as LogEntry;
+      if (values.org !== undefined && values.org !== record.org) {
+        throw new DecideError("policy", `decision_id ${id} is logged under "${record.org}", not --org "${values.org}"`);
+      }
       if (record.request_sha256 !== values["request-sha256"])
         throw new DecideError("invalid_input", "request digest does not match the recorded packet");
       const answer = Object.hasOwn(record.answers, values.question) ? record.answers[values.question] : undefined;
@@ -522,6 +530,9 @@ async function runFeedback(argv: readonly string[], deps: CliDeps): Promise<numb
           ? `no logged decide call has decision_id ${id}`
           : `decision_id ${id} is logged by several companies (${orgs.join(", ")})`,
       );
+    }
+    if (values.org !== undefined && values.org !== orgs[0]) {
+      throw new DecideError("policy", `decision_id ${id} is logged under "${orgs[0]}", not --org "${values.org}"`);
     }
     const entry = {
       ts: deps.clock().toISOString(),
@@ -914,6 +925,7 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
     case "set-info":
       return runSetInfo(rest, deps);
     case "version":
+    case "--version":
       deps.write(`${JSON.stringify({ name: "decide", version: VERSION })}\n`);
       return 0;
     case undefined:

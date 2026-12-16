@@ -1,6 +1,6 @@
 # agent-decisions
 
-`decide` is a command-line tool that lets local agents and skills ask typed questions of System One decision models (Google Gemini Decisions `gemini-decision-1`, Cloudflare Clef `clef-2`/`clef`/`clef-flash`, TypeSafe Jev `jev-1.14.0`, and OpenAI Decisions `gpt-6-luna`) and run typed extraction/estimation with Cloudflare Clairic (`@cf/cloudflare/clairic`). It routes each call to the configured organization's provider and key, and reports answer probabilities or extracted fields without approving any action.
+`decide` is a command-line tool that lets local agents and skills ask typed questions of System One decision models (Google Gemini Decisions `gemini-decision-2`/`gemini-decision-1`, Cloudflare Clef `clef-2`/`clef`/`clef-flash`, TypeSafe Jev `jev-1.14.0`, and OpenAI Decisions `gpt-6-luna`) and run typed extraction/estimation with Cloudflare Clairic (`@cf/cloudflare/clairic`). It routes each call to the configured organization's provider and key, and reports answer probabilities or extracted fields without approving any action.
 
 `decide` is problem-agnostic. Question sets, evidence preparation, and calibration suites belong to the calling skill. See the [CLI contract](docs/interface-v2.md).
 
@@ -29,11 +29,12 @@ decide route [--org ORG] [--provider NAME]
 decide feedback --id DECISION_ID --expected proceed
 ```
 
-Use the existing `clef` provider for [Clef 2](https://developers.cloudflare.com/workers-ai/models/clef-2/). Pass the same flags to `route`, `eval`, and `eval-files` to override the configured model for one call.
+Use the existing `gemini` and `clef` providers for [Gemini Decision 2](https://aistudio.google.com/docs/models/gemini-decision-2.md) and [Clef 2](https://developers.cloudflare.com/workers-ai/models/clef-2/). Pass the same flags to `route`, `eval`, and `eval-files` to override the configured model for one call.
 
 ```sh
+decide route --org work --provider gemini --model gemini-decision-2
 decide route --org work --provider clef --model clef-2
-decide eval --org work --provider clef --model clef-2 --request request.json --dry-run
+decide eval --org work --provider gemini --model gemini-decision-2 --request request.json --dry-run
 ```
 
 ## Configuration and Environment

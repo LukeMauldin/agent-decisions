@@ -6,11 +6,11 @@ import { bad, isRecord, parseSystemOneAnswers } from "./parse.ts";
 import type { Provider, ProviderCallContext, ProviderResult } from "./types.ts";
 
 export const GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/decisions";
-export const GEMINI_MODELS = ["gemini-decision-1"] as const;
+export const GEMINI_MODELS = ["gemini-decision-1", "gemini-decision-2"] as const;
 export type GeminiModel = (typeof GEMINI_MODELS)[number];
 
 /**
- * Documented at https://aistudio.google.com/docs/decisions-api.md (verified 2026-12-04):
+ * Documented at https://aistudio.google.com/docs/decisions-api.md (verified 2026-12-15):
  * 1-1,000 questions; 2-255 choice options; 2-255 score levels; 262,144-token context;
  * question keys must match [A-Za-z0-9_-]{1,64}.
  */

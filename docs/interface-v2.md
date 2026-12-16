@@ -49,9 +49,12 @@ command publishes exact names and constraints. Unknown fields are rejected.
 Adapters translate this provider-neutral vocabulary into their wire formats.
 Documented adapter bounds enforced by local validation and execution:
 
-- **Google Decisions (`gemini`, `gemini-decision-1`):** requires `paid_tier = true` in config;
+- **Google Decisions (`gemini`, `gemini-decision-2`/`gemini-decision-1`):** requires `paid_tier = true` in config;
   receives non-empty text (JSON state serialized as text); up to 1,000 questions, 255 choice options,
   255 score levels, 262,144-token context; question IDs must match `^[A-Za-z0-9_-]{1,64}$` (no dots).
+  `gemini-decision-2` (supported since 0.4.2) returns yes/no (`noul`) probabilities across the full `[0, 1]`
+  range and spread-aware native `score` confidence (`confidence_native`), whereas `gemini-decision-1` bounds
+  `noul` to `[0.01, 0.99]` and sets native `score` confidence to `max(probabilities.values())`.
 - **Cloudflare Clef** supports `clef`, `clef-flash`, and `clef-2` (since 0.4.1) under provider `clef`.
   For [Clef 2](https://developers.cloudflare.com/workers-ai/models/clef-2/), `--model clef-2` selects
   `@cf/cloudflare/clef-2` and sends `"model": "clef-2"` in the body. The adapter accepts text or
@@ -179,8 +182,8 @@ index. `null` records that the label is unknown or withdrawn. `--source` is a
 nonempty provenance description of at most 200 characters, without personal
 data. This mode cannot be combined with `--expected` or `--note`.
 
-The CLI resolves the company from exactly one primary decision record, verifies
-the supplied digest, and checks the label against that question's recorded answer
+The CLI resolves the company from exactly one primary decision record (verifying optional
+`--org` when supplied), verifies the supplied digest, and checks the label against that question's recorded answer
 domain. Unanswered questions cannot be labelled through this command. Records go
 to `<state>/<org>/question-feedback.jsonl` with mode 0600, separately from outcome
 feedback. Consumers resolve revisions by append order for each decision/question;

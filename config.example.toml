@@ -20,7 +20,7 @@ account_id = "<32-char-cloudflare-account-id>"
 key_file = "~/.config/agent-decisions/keys/work-cloudflare.key"
 
 [orgs.work.providers.gemini]
-model = "gemini-decision-1" # Google Decisions API; paid_tier = true is required
+model = "gemini-decision-2" # or "gemini-decision-1" (Google Decisions API; paid_tier = true is required)
 paid_tier = true
 key_file = "~/.config/agent-decisions/keys/work-gemini.key"
 

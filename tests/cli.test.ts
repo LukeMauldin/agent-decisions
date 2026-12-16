@@ -286,7 +286,10 @@ describe("decide commands", () => {
       },
     });
     expect(await main(["version"], deps)).toBe(0);
-    expect(JSON.parse(out)).toEqual({ name: "decide", version: "0.4.1" });
+    expect(JSON.parse(out)).toEqual({ name: "decide", version: "0.4.2" });
+    out = "";
+    expect(await main(["--version"], deps)).toBe(0);
+    expect(JSON.parse(out)).toEqual({ name: "decide", version: "0.4.2" });
     expect(await main(["bogus"], deps)).toBe(2);
     expect(err).toContain("unknown command");
   });

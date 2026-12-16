@@ -149,10 +149,13 @@ describe("configRouter", () => {
     expect(keyEnvName("acme", "jev")).toBe("DECIDE_API_KEY_ACME_JEV");
   });
 
-  test("routes gemini and rejects clairic on eval", async () => {
+  test("routes gemini (including gemini-decision-2 override) and rejects clairic on eval", async () => {
     const g = await router()(at("beta/repo", { provider: "gemini" }));
     expect(g.provider.name).toBe("gemini");
     expect(g.model).toBe("gemini-decision-1");
+    const g2 = await router()(at("beta/repo", { provider: "gemini", model: "gemini-decision-2" }));
+    expect(g2.provider.name).toBe("gemini");
+    expect(g2.model).toBe("gemini-decision-2");
     await expect(router()(at("beta/repo", { provider: "gemini", model: "gemini-2.5-pro" }))).rejects.toThrow(
       "not a Gemini Decisions model",
     );

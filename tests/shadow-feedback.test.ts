@@ -168,12 +168,20 @@ describe("decide feedback", () => {
     expect(h.feedbacks).toHaveLength(0);
   });
 
+  test("accepts a matching --org and rejects a mismatching --org", async () => {
+    const h = await checked();
+    expect(await main(["feedback", "--id", "0199c4a2-5b1e-7c3d-8e4f-0123456789ab", "--expected", "proceed", "--org", "beta"], h.deps)).toBe(0);
+    expect(h.feedbacks).toHaveLength(1);
+    expect(await main(["feedback", "--id", "0199c4a2-5b1e-7c3d-8e4f-0123456789ab", "--expected", "proceed", "--org", "alpha"], h.deps)).toBe(3);
+    expect(h.feedbacks).toHaveLength(1);
+  });
+
   test("rejects bad arguments", async () => {
     const h = await checked();
     expect(await main(["feedback", "--id", "0199c4a2-5b1e-7c3d-8e4f-0123456789ab", "--expected", "maybe"], h.deps)).toBe(2);
     expect(await main(["feedback", "--id", "abc", "--expected", "escalate"], h.deps)).toBe(2);
     expect(await main(["feedback", "--expected", "escalate"], h.deps)).toBe(2);
-    expect(await main(["feedback", "--id", "0199c4a2-5b1e-7c3d-8e4f-0123456789ab", "--expected", "proceed", "--org", "beta"], h.deps)).toBe(2);
+    expect(await main(["feedback", "--id", "0199c4a2-5b1e-7c3d-8e4f-0123456789ab", "--expected", "proceed", "--org", ""], h.deps)).toBe(2);
     expect(h.feedbacks).toHaveLength(0);
   });
 });

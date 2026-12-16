@@ -208,29 +208,37 @@ describe("Gemini Decisions adapter", () => {
     usage: { total_input_tokens: 180, total_output_tokens: 0, total_tokens: 180 },
   };
 
-  test("sends x-goog-api-key, maps noul criteria to true_description/false_description, and parses answers + usage", async () => {
-    const result = await call(provider(), "gemini-decision-1", geminiRaw);
-    expect(seen[0]?.apiKey).toBe("gemini-test-key");
-    expect(seen[0]?.authorization).toBeNull();
-    expect(seen[0]?.body.model).toBe("gemini-decision-1");
-    expect(seen[0]?.body.input).toBe(request.state);
-    expect(result.model).toBe("gemini-decision-1");
-    expect(result.usage).toEqual({ input_tokens: 180, output_tokens: 0 });
-    expect(result.answers.route?.type === "choice" && result.answers.route.choice).toBe("billing");
-    expect(result.answers.urgent?.type === "noul" && result.answers.urgent.probability).toBe(0.94);
+  test.each(["gemini-decision-1", "gemini-decision-2"])(
+    "sends x-goog-api-key, maps noul criteria, and parses %s answers + usage (including full [0, 1] noul bounds)",
+    async (model) => {
+      const noulProb = model === "gemini-decision-2" ? 0.997 : 0.94;
+      const raw = {
+        ...geminiRaw,
+        answers: { ...geminiRaw.answers, urgent: { type: "noul", noul: noulProb, confidence: noulProb } },
+      };
+      const result = await call(provider(), model, raw);
+      expect(seen[0]?.apiKey).toBe("gemini-test-key");
+      expect(seen[0]?.authorization).toBeNull();
+      expect(seen[0]?.body.model).toBe(model);
+      expect(seen[0]?.body.input).toBe(request.state);
+      expect(result.model).toBe(model);
+      expect(result.usage).toEqual({ input_tokens: 180, output_tokens: 0 });
+      expect(result.answers.route?.type === "choice" && result.answers.route.choice).toBe("billing");
+      expect(result.answers.urgent?.type === "noul" && result.answers.urgent.probability).toBe(noulProb);
 
-    expect(
-      toGeminiQuestion({
+      expect(
+        toGeminiQuestion({
+          type: "noul",
+          instructions: "Is it a defect?",
+          criteria: { true: "Broken item.", false: "Preference." },
+        }),
+      ).toEqual({
         type: "noul",
         instructions: "Is it a defect?",
-        criteria: { true: "Broken item.", false: "Preference." },
-      }),
-    ).toEqual({
-      type: "noul",
-      instructions: "Is it a defect?",
-      criteria: { true_description: "Broken item.", false_description: "Preference." },
-    });
-  });
+        criteria: { true_description: "Broken item.", false_description: "Preference." },
+      });
+    },
+  );
 
   test("maps HTTP 400 safety block to invalid_response (unresolved)", async () => {
     const blocked = { error: { code: "safety", message: "Request blocked due to safety violations." } };
