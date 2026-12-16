@@ -7,11 +7,13 @@ import { answeredEnvelope, unresolvedEnvelope, type Envelope, type EnvelopeConte
 import { DecideError, asDecideError, exitCodeFor } from "./errors.ts";
 import { evaluate } from "./execute.ts";
 import { canonicalJson, logEntryFor, sha256Hex } from "./log.ts";
+import { checkRemoteDeadline, RemoteClient, remoteDryRunRoute, remoteTarget, resolveRemoteOrg } from "./remote.ts";
 import type { Route, RouteRequest } from "./route.ts";
-import { loadSetFile } from "./set-file.ts";
-import { escalationsFor, profileFor, ruleEvaluations, validateSetState, type QuestionSet } from "./sets.ts";
+import { restoreBindingFiles } from "./service.ts";
+import { readSetSources, type SetSources } from "./set-file.ts";
+import { escalationsFor, parseSetToml, profileFor, ruleEvaluations, validateSetState, type QuestionSet } from "./sets.ts";
 import type { JsonValue, NativeRequest } from "./types.ts";
-import { parseRequestText, validateForProvider, validateSetBody } from "./validate.ts";
+import { parseRequestText, validateForProvider, validateSetBody, type ProviderLimits } from "./validate.ts";
 import type { CliDeps } from "./cli.ts";
 
 export const DEFAULT_CONCURRENCY = 4;
@@ -238,9 +240,21 @@ export async function runEvalFiles(argv: readonly string[], deps: CliDeps): Prom
 
     const textReader = async (path: string) => new TextDecoder("utf-8", { fatal: true }).decode(await deps.readFile(path));
 
+    // Routing flags, also used to detect a remote organization before any file is read.
+    const routeReq: RouteRequest = {
+      cwd: deps.cwd,
+      ...(values.org === undefined ? {} : { org: values.org as string }),
+      ...(values.provider === undefined ? {} : { provider: values.provider as string }),
+      ...(values.model === undefined ? {} : { model: values.model as string }),
+    };
+    const remote = await resolveRemoteOrg(deps.loadConfig, values.config as string | undefined, routeReq);
+    if (remote !== null) checkRemoteDeadline(deadlineMs);
+
     let set: QuestionSet | null = null;
+    let sources: SetSources | undefined;
     if (values["set-file"] !== undefined) {
-      set = await loadSetFile(values["set-file"] as string, textReader);
+      sources = await readSetSources(values["set-file"] as string, textReader);
+      set = parseSetToml(sources.setToml, sources.profilesToml, sources.labels);
     }
 
     let rawTemplate: unknown;
@@ -282,14 +296,28 @@ export async function runEvalFiles(argv: readonly string[], deps: CliDeps): Prom
     }
 
     // Resolve routing once upfront so policy/config failures abort cleanly before reading files.
-    const routeReq: RouteRequest = {
-      cwd: deps.cwd,
-      ...(values.org === undefined ? {} : { org: values.org as string }),
-      ...(values.provider === undefined ? {} : { provider: values.provider as string }),
-      ...(values.model === undefined ? {} : { model: values.model as string }),
-    };
-    const resolver = await deps.loadRouter(values.config as string | undefined);
-    const route: Route = await resolver(routeReq);
+    // A local route evaluates in process; a remote organization gets a client
+    // (live) or an offline route from flags, cached defaults, or GET /v2/route (dry run).
+    let route: Route | null = null;
+    let client: RemoteClient | null = null;
+    let routed: { org: string; provider: string | null; model: string | null; limits: ProviderLimits | null };
+    if (remote === null) {
+      const resolver = await deps.loadRouter(values.config as string | undefined);
+      route = await resolver(routeReq);
+      routed = { org: route.org, provider: route.provider.name, model: route.model, limits: route.provider.limits };
+    } else {
+      client = new RemoteClient(remote.org, deps.remote ?? {});
+      if (dryRun) {
+        const offline = remoteDryRunRoute(
+          remote.org.name,
+          await remoteTarget(client, { ...(routeReq.provider === undefined ? {} : { provider: routeReq.provider }), ...(routeReq.model === undefined ? {} : { model: routeReq.model }) }, "eval"),
+          remote.reason,
+        );
+        routed = { org: offline.org, provider: offline.provider.name, model: offline.model, limits: offline.provider.limits };
+      } else {
+        routed = { org: remote.org.name, provider: routeReq.provider ?? null, model: routeReq.model ?? null, limits: null };
+      }
+    }
 
     const { targets, skipped: discoverySkipped } = await discoverTargets(
       positionals,
@@ -301,6 +329,8 @@ export async function runEvalFiles(argv: readonly string[], deps: CliDeps): Prom
     const skipped: SkippedFile[] = [...discoverySkipped];
     const warnings: string[] = dryRun ? ["dry_run: no provider calls were made"] : [];
     const results: Array<Record<string, unknown> | null> = new Array(targets.length).fill(null);
+    /** The provider and model the remote service reported, when no flag named them. */
+    let servedBy: { provider: string; model: string | null } | null = null;
     let nextIndex = 0;
 
     const processOne = async (index: number): Promise<void> => {
@@ -353,7 +383,7 @@ export async function runEvalFiles(argv: readonly string[], deps: CliDeps): Prom
         const requestSha = sha256Hex(canonicalJson({ state: request.state, questions: request.questions }));
 
         if (dryRun) {
-          validateForProvider(request, route.provider.name, route.provider.limits);
+          validateForProvider(request, routed.provider as string, routed.limits as ProviderLimits);
           results[index] = {
             file: target.displayPath,
             decision_id: decisionId,
@@ -370,6 +400,49 @@ export async function runEvalFiles(argv: readonly string[], deps: CliDeps): Prom
           return;
         }
 
+        if (client !== null) {
+          // Remote: send the locally built packet; the service answers with the envelope and log entries.
+          const bindings = [...staticBindRecords, fileBindRecord];
+          const result = await client.eval({
+            request: body,
+            ...(sources === undefined ? {} : { set_toml: sources.setToml, profiles_toml: sources.profilesToml }),
+            ...(routeReq.provider === undefined ? {} : { provider: routeReq.provider }),
+            ...(routeReq.model === undefined ? {} : { model: routeReq.model }),
+            deadline_ms: deadlineMs,
+            bindings_meta: bindings.map(({ path, sha256, bytes }) => ({ path, sha256, bytes })),
+          });
+          const remoteEnvelope = result.envelope;
+          restoreBindingFiles(remoteEnvelope, bindings);
+          for (const entry of result.logEntries) {
+            try {
+              await deps.recorder.log(entry);
+            } catch (logError) {
+              warnings.push(`log_unavailable (${target.displayPath}): ${logError instanceof Error ? logError.message : String(logError)}`);
+            }
+          }
+          if (servedBy === null && remoteEnvelope.provider !== null) {
+            servedBy = { provider: remoteEnvelope.provider, model: remoteEnvelope.model };
+          }
+          const remoteError = remoteEnvelope.error;
+          results[index] = {
+            file: target.displayPath,
+            decision_id: remoteEnvelope.decision_id,
+            status: remoteError === null ? "answered" : "unresolved",
+            outcome: remoteEnvelope.outcome,
+            calibration_status: remoteEnvelope.calibration_status,
+            escalations: remoteEnvelope.escalations,
+            answers: remoteEnvelope.answers,
+            timing_ms: remoteEnvelope.timing_ms,
+            usage: remoteEnvelope.usage,
+            request_sha256: requestSha,
+            error:
+              remoteError === null
+                ? null
+                : { category: remoteError.category, message: remoteError.message, outcome_unknown: remoteEnvelope.outcome_unknown },
+          };
+          return;
+        }
+        if (route === null) throw new DecideError("internal", "no local route");
         const evalResult = await evaluate(request, route.provider, { model: route.model, deadlineMs });
         const context: EnvelopeContext = {
           decisionId,
@@ -410,9 +483,9 @@ export async function runEvalFiles(argv: readonly string[], deps: CliDeps): Prom
           request === null ? null : sha256Hex(canonicalJson({ state: request.state, questions: request.questions }));
         const context: EnvelopeContext = {
           decisionId,
-          org: route.org,
-          provider: route.provider.name,
-          model: route.model,
+          org: routed.org,
+          provider: routed.provider,
+          model: routed.model,
           bindings: fileBindRecord === null ? staticBindRecords : [...staticBindRecords, fileBindRecord],
           warnings: [],
           timingMs: Math.round(deps.now() - started),
@@ -478,12 +551,14 @@ export async function runEvalFiles(argv: readonly string[], deps: CliDeps): Prom
       }
     }
 
+    // Assigned inside the workers; TypeScript cannot see that through the closure.
+    const served = servedBy as { provider: string; model: string | null } | null;
     const summary = {
       schema_version: CONTRACT_VERSION,
       kind: "eval-files",
-      org: route.org,
-      provider: route.provider.name,
-      model: route.model,
+      org: routed.org,
+      provider: routed.provider ?? served?.provider ?? null,
+      model: routed.model ?? served?.model ?? null,
       set: set === null ? null : { name: set.name, version: set.version, digest: set.digest },
       dry_run: dryRun,
       counts: {

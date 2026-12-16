@@ -615,7 +615,8 @@ async function refreshTokens(org: RemoteOrg, token: TokenFile, deps: AuthDeps): 
 /**
  * Return a usable access token for `org`, refreshing under `<token_file>.lock`
  * when it expires within 60 s or when the caller reports `rejectedAccessToken`.
- * Never opens a browser: a missing token file or a rejected refresh token
+ * After a 401, a token a sibling already rotated is used only if it is fresh;
+ * otherwise it is refreshed as well. Never opens a browser: a missing token file or a rejected refresh token
  * throws the exit-3 `policy` error from {@link authenticationRequired}.
  */
 export async function getAccessToken(
@@ -624,8 +625,9 @@ export async function getAccessToken(
   deps: AuthDeps = {},
 ): Promise<string> {
   const rejected = options.rejectedAccessToken;
+  // Reactive: a sibling's rotated token is used only if it is also fresh.
   const needsRefresh = (token: TokenFile): boolean =>
-    rejected === undefined ? !isFresh(token, nowSeconds(deps)) : token.access_token === rejected;
+    !isFresh(token, nowSeconds(deps)) || (rejected !== undefined && token.access_token === rejected);
 
   const current = await readTokenFile(org.tokenFile);
   if (current === undefined) throw authenticationRequired(org.name);

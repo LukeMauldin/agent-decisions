@@ -35,6 +35,8 @@ key_file = "~/.config/agent-decisions/keys/work-openai.key"
 # A remote organization: `decide` resolves files locally and sends packets to a
 # hosted decisions service. It holds no provider keys, so it must not have
 # [orgs.<name>.providers.*]. http:// is accepted only for 127.0.0.1/localhost.
+# Sign in with `decide auth login --org hosted` (interactive terminal); the
+# token file is created with mode 0600 in a 0700 directory.
 # [orgs.hosted]
 # mode = "remote"
 # url = "https://decisions.example.com"

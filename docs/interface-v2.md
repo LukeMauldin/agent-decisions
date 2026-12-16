@@ -225,3 +225,91 @@ cases and must be interpreted with coverage. Estimated costs cover planned calls
 latency is a sequential sum and remains null if required measurements are absent.
 The tool does not infer production prevalence, probability calibration, or the
 best threshold. Selecting new thresholds still requires separate tuning data.
+
+## Remote organizations
+
+An organization with `mode = "remote"` in `config.toml` has no local provider
+keys. `decide` reads every local input (`--request`/stdin, `--bind`,
+`--set-file` with the sibling `profiles.toml`, `--state-file`, and the
+`eval-files` files) and validates the packet with the same code as local mode,
+so invalid input fails locally with the same envelope and exit code and never
+reaches the network. It then calls the organization's `url` with an OAuth
+bearer token. stdout keeps the v2 contract: the same envelope shapes and exit
+codes as local mode.
+
+### Sign-in (`decide auth`)
+
+```sh
+decide auth login  --org ORG    # browser sign-in: OAuth 2.1 authorization code + PKCE on a 127.0.0.1 loopback
+decide auth status --org ORG    # token metadata as JSON; never token values
+decide auth logout --org ORG    # revoke the refresh token when supported, then delete the token file
+```
+
+`login` needs an interactive terminal (otherwise exit 3). It discovers the
+authorization server from `<url>/.well-known/oauth-protected-resource`, stores
+the token in `token_file` (default `~/.config/agent-decisions/tokens/<org>/token.json`,
+directory 0700, file 0600), and caches the service's default provider and model
+from `GET <url>/v2/route` for offline dry runs. Other commands never open a
+browser: they refresh an access token that expires within 60 s under
+`<token_file>.lock`, and on HTTP 401 they refresh once per command and retry
+once. A missing token file or a rejected refresh exits 3 with
+`authentication required for org "<org>": run "decide auth login --org <org>" in an interactive terminal`.
+
+### Command mapping
+
+| Command | Remote behaviour |
+|---|---|
+| `eval --dry-run`, `eval-files --dry-run`, `extract --dry-run` | Offline. The route comes from `--provider`/`--model`, else the cached defaults, else the evidence-free `GET /v2/route`. Validation uses the provider's documented limits (`decide capabilities`). No evidence is sent. |
+| `route` | `GET <url>/v2/route?provider=&model=`; prints the service's v2 route JSON. |
+| `eval` | `POST <url>/v2/eval`. Appends every returned log entry (primary and shadows) to the local `decisions.jsonl`, restores each binding's local `file` path, and prints only the envelope. |
+| `eval-files` | One `POST /v2/eval` per file, at most `--concurrency` (1–16) in flight; per-file log entries are appended locally; exit 5 when any file is unresolved. |
+| `extract` | `POST <url>/v2/extract`; prints the extraction envelope. |
+| `feedback` | Finds the decision's organization in the local log; for a remote organization, `POST <url>/v2/feedback` first, then the local append. |
+
+Remote-only refusals (exit 2, before any network call): `--capture` on `eval`;
+`--deadline-ms` above 90000 (the service's evaluation budget) on `eval`,
+`eval-files`, and `extract`, including dry runs; more than 16 top-level
+`type: "text"` fields on `extract`.
+
+### Wire contract
+
+All requests carry `Authorization: Bearer <access token>`, use no redirects, and
+time out after `deadline_ms + 30000` ms (evaluation and extraction) or 10000 ms
+(route and feedback).
+
+- `GET /v2/route?provider=&model=` → `200 {org, provider, model, reason, kind?}`.
+- `POST /v2/eval` with `{request, set_toml?, profiles_toml?, provider?, model?, deadline_ms, bindings_meta}`.
+  `request` already contains bound file text in `state`; `bindings_meta` is
+  `[{path, sha256, bytes}]` and never carries a local file path. With `set_toml`,
+  `request` is `{state}` and `profiles_toml` is required. → `200 {envelope, log_entries}`
+  for every packet the service evaluated, including unresolved ones: `envelope`
+  is the public v2 envelope and `log_entries` holds exactly one `role: "primary"`
+  entry and any `role: "shadow"` entries, all with the envelope's `decision_id`.
+- `POST /v2/extract` with `{request, provider?, model?, deadline_ms}` → `200 {envelope}`
+  (the v2 extraction envelope).
+- `POST /v2/feedback` with `{decision_id, expected, note?}` or
+  `{decision_id, question, label, source, request_sha256}` → any `2xx`.
+- Errors before evaluation use a non-2xx status and may carry
+  `{error: {category, message}}`.
+
+The CLI maps HTTP failures onto the existing categories and never repeats a
+response body in its messages (a body could echo request text):
+
+| Response | Category (exit) |
+|---|---|
+| 401 after the one refresh and retry | `policy` (3) |
+| 403 | `policy` (3) |
+| 413, 429 | `capacity` (4) |
+| 5xx, connection failure | `unavailable` (5); `outcome_unknown` when the request may have been sent |
+| 408, or no answer within the timeout | `deadline` (6) |
+| 404, non-JSON or malformed 2xx body, binding metadata that does not match | `invalid_response` (7) |
+| other 4xx | the body's `error.category` when valid, else `invalid_input` (2) for 400/422 and `invalid_response` (7) otherwise |
+
+A transport or HTTP failure produces a local unresolved envelope (with the
+organization name, local bindings, set, and request digest) and a local log
+entry, as a provider failure does in local mode.
+
+`scripts/calibrate.ts run` evaluates models of a remote organization through
+`POST /v2/eval` as native v2 packets (keeping reversed option orders), at most
+2 requests per second, and retries HTTP 429 after `Retry-After` or an
+exponential backoff (1 s doubling, capped at 30 s, 6 attempts).

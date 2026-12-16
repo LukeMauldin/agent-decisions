@@ -40,6 +40,12 @@ function errorCode(error: unknown): string | undefined {
   return undefined;
 }
 
+/** A rejected fetch that failed before any request byte could reach the server. */
+export function requestNotSent(error: unknown): boolean {
+  const code = errorCode(error);
+  return code !== undefined && NOT_SENT_CODES.has(code);
+}
+
 /** Classify a rejected fetch. Unknown failures are treated as possibly delivered. */
 export function classifyFetchError(error: unknown, signal: AbortSignal): DecideError {
   if (signal.aborted) {

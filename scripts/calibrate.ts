@@ -22,23 +22,82 @@
  *  - unresolved calls are reported, and excluded from both rates.
  * `run` submits suite evidence to configured providers and incurs usage charges;
  * run it only on synthetic or explicitly authorized cases.
+ *
+ * A model whose org has `mode = "remote"` is evaluated through the hosted
+ * service's POST /v2/eval (signed in with `decide auth login`), paced to at
+ * most 2 requests per second, retrying HTTP 429 with backoff.
  */
 import { appendFile, mkdir } from "node:fs/promises";
 import { dirname, join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { normalizeAnswers } from "../src/answers.ts";
-import { defaultConfigPath } from "../src/config.ts";
+import { nativeRequestV2 } from "../src/contract.ts";
+import { defaultConfigPath, isRemoteOrg, orgNamed } from "../src/config.ts";
 import { loadConfig } from "../src/config-file.ts";
 import { DecideError } from "../src/errors.ts";
 import { evaluate } from "../src/execute.ts";
 import { parseJsonl } from "../src/file-recorder.ts";
+import { pacer, RemoteClient, RemoteHttpError } from "../src/remote.ts";
 import { configRouter } from "../src/route.ts";
 import { escalationsFor, validateSetState, type Profile, type QuestionSet } from "../src/sets.ts";
-import type { Answer, ChoiceQuestion, ProviderAnswer, Questions } from "../src/types.ts";
+import type { Answer, ChoiceQuestion, NativeRequest, ProviderAnswer, Questions } from "../src/types.ts";
 import { caseHash, loadSuite, servesCase, type Suite, type SuiteCase } from "./suite.ts";
 
 /** Default per-call deadline in milliseconds. */
 const DEADLINE_MS = 10_000;
+/** Remote pacing: at most 2 requests per second (120 per minute). */
+export const REMOTE_MIN_INTERVAL_MS = 500;
+/** Attempts for one remote call that keeps hitting HTTP 429. */
+export const REMOTE_RATE_LIMIT_ATTEMPTS = 6;
+
+/** One evaluation as calibration records it. */
+export type CallResult = { readonly answers: Record<string, Answer>; readonly model: string };
+export type CallFn = (request: NativeRequest) => Promise<CallResult>;
+
+/**
+ * Evaluate through a remote organization's POST /v2/eval. Requests go as
+ * native v2 packets (so reversed option orders are kept), every start waits on
+ * the shared pacer, and HTTP 429 waits for Retry-After or an exponential
+ * backoff (1 s, 2 s, 4 s, ... capped at 30 s) before retrying. The normalized
+ * answers come from the primary log entry the service returns.
+ */
+export function remoteCall(
+  client: RemoteClient,
+  target: { readonly provider: string; readonly model: string },
+  options: {
+    readonly pace: () => Promise<void>;
+    readonly sleep?: (ms: number) => Promise<void>;
+    readonly deadlineMs?: number;
+    readonly attempts?: number;
+  },
+): CallFn {
+  const sleep = options.sleep ?? ((ms: number) => Bun.sleep(ms));
+  const attempts = options.attempts ?? REMOTE_RATE_LIMIT_ATTEMPTS;
+  return async (request) => {
+    for (let attempt = 1; ; attempt += 1) {
+      await options.pace();
+      try {
+        const { envelope, logEntries } = await client.eval({
+          request: nativeRequestV2(request),
+          provider: target.provider,
+          model: target.model,
+          deadline_ms: options.deadlineMs ?? DEADLINE_MS,
+          bindings_meta: [],
+        });
+        if (envelope.error !== null) throw new DecideError(envelope.error.category, envelope.error.message);
+        const primary = logEntries.find((entry) => entry.role === "primary");
+        if (primary === undefined) throw new DecideError("invalid_response", "remote service returned no primary log entry");
+        return { answers: { ...primary.answers }, model: envelope.model ?? target.model };
+      } catch (error) {
+        if (error instanceof RemoteHttpError && error.status === 429 && attempt < attempts) {
+          await sleep(error.retryAfterMs ?? Math.min(1_000 * 2 ** (attempt - 1), 30_000));
+          continue;
+        }
+        throw error;
+      }
+    }
+  };
+}
 const GRID = Array.from({ length: 96 }, (_, i) => (95 - i) / 100);
 
 export type CallRecord = {
@@ -223,10 +282,26 @@ async function run(suite: Suite, values: Record<string, string | undefined>): Pr
   const wanted = values.models?.split(",");
   const models = suite.models.filter((m) => wanted === undefined || wanted.includes(m.label));
   if (wanted !== undefined && models.length !== wanted.length) throw new Error(`unknown model label in --models ${values.models}`);
-  const route = configRouter(await loadConfig(values.config ?? process.env.DECIDE_CONFIG ?? defaultConfigPath()));
+  const config = await loadConfig(values.config ?? process.env.DECIDE_CONFIG ?? defaultConfigPath());
+  const route = configRouter(config);
+  // One pacer for every remote call in this run, across models and workers.
+  const pace = pacer(REMOTE_MIN_INTERVAL_MS);
   await mkdir(suite.runsDir, { recursive: true });
   for (const model of models) {
-    const routed = await route({ org: model.org, provider: model.provider, model: model.model, cwd: process.cwd() });
+    const org = orgNamed(config, model.org);
+    let call: CallFn;
+    let routedModel: string;
+    if (org !== undefined && isRemoteOrg(org)) {
+      routedModel = model.model;
+      call = remoteCall(new RemoteClient(org), { provider: model.provider, model: model.model }, { pace });
+    } else {
+      const routed = await route({ org: model.org, provider: model.provider, model: model.model, cwd: process.cwd() });
+      routedModel = routed.model;
+      call = async (request) => {
+        const result = await evaluate(request, routed.provider, { model: routed.model, deadlineMs: DEADLINE_MS });
+        return { answers: result.answers, model: result.model };
+      };
+    }
     const file = join(suite.runsDir, `${model.label}.jsonl`);
     const done = new Set(
       currentRecords(suite, await readRecords(file))
@@ -259,7 +334,7 @@ async function run(suite: Suite, values: Record<string, string | undefined>): Pr
         for (let attempt = 1; record === undefined; attempt += 1) {
           const started = performance.now();
           try {
-            const result = await evaluate(request, routed.provider, { model: routed.model, deadlineMs: DEADLINE_MS });
+            const result = await call(request);
             record = { ...base, model: result.model, ms: Math.round(performance.now() - started), attempts: attempt, answers: result.answers };
           } catch (error) {
             const decideError = error instanceof DecideError ? error : new DecideError("internal", String(error));
@@ -271,7 +346,7 @@ async function run(suite: Suite, values: Record<string, string | undefined>): Pr
             failures += 1;
             record = {
               ...base,
-              model: routed.model,
+              model: routedModel,
               ms: Math.round(performance.now() - started),
               attempts: attempt,
               error: { category: decideError.category, message: decideError.message },

@@ -4,8 +4,9 @@ import { CONTRACT_VERSION, REQUEST_SCHEMA, exampleRequest, nativeRequestV2, pars
 import { capabilities } from "./capabilities.ts";
 import { compareWorkflows } from "./compare.ts";
 import { parseArgs } from "node:util";
+import { login, logout, status as authStatus, type AuthDeps, type RemoteOrg } from "./auth.ts";
 import { applyBindings, parseBind, type BindRecord } from "./bind.ts";
-import { defaultConfigPath } from "./config.ts";
+import { defaultConfigPath, isRemoteOrg, orgNamed, type Config, type RemoteOrgConfig } from "./config.ts";
 import { loadConfig } from "./config-file.ts";
 import { unresolvedEnvelope, type Envelope } from "./envelope.ts";
 import { DecideError, asDecideError, exitCodeFor } from "./errors.ts";
@@ -13,20 +14,35 @@ import { runEvalFiles } from "./eval-files.ts";
 import { defaultStateDir, fileRecorder } from "./file-recorder.ts";
 import { EXPECTED_OUTCOMES, logEntryFor, type ExpectedOutcome, type LogEntry, type Recorder } from "./log.ts";
 import {
+  RemoteClient,
+  checkRemoteDeadline,
+  checkRemoteTextFields,
+  remoteDryRunRoute,
+  remoteTarget,
+  resolveRemoteOrg,
+  type RemoteDeps,
+  type ResolvedRemote,
+  type RemoteFeedbackBody,
+} from "./remote.ts";
+import {
   configExtractRouter,
   configRouter,
+  resolveOrg,
   type ExtractRouteResolver,
   type RouteRequest,
   type RouteResolver,
 } from "./route.ts";
-import { validateExtractForClairic, validateExtractRequest } from "./providers/clairic.ts";
+import { isClairicModel, validateExtractForClairic, validateExtractRequest, type ClairicClient } from "./providers/clairic.ts";
 import {
   evalPacket,
   extractPacket,
+  extractRequestDigest,
+  requestDigest,
   restoreBindingFiles,
   setInfo,
   unresolvedExtractEnvelope,
   type EvalPacketResult,
+  type ExtractEnvelope,
 } from "./service.ts";
 import { loadSetFile, readSetSources, type SetSources } from "./set-file.ts";
 import { validateSetState } from "./sets.ts";
@@ -54,6 +70,7 @@ Commands:
   route      Show which organization, provider, and model a call would use
   set-info   Validate a question set file and print its digest and profiles
   feedback   Record what a logged call should have returned (ground truth for re-tuning)
+  auth       Sign in to a remote organization: auth login|status|logout --org ORG
   version    Print the version
 
 Routing options (eval, eval-files, extract, route):
@@ -87,6 +104,7 @@ feedback options:
   --expected proceed|escalate   What the call should have returned
   --note TEXT         Optional short note; never include personal data
   --org ORG           Optional check that the logged decision belongs to ORG
+  --config FILE       Config file, to find whether the decision's organization is remote
   --question ID --label JSON --source TEXT --request-sha256 HASH
                       Record a per-question label (instead of --expected)
                       Label is boolean, option string, Score index, or null for unknown
@@ -98,6 +116,22 @@ eval options:
   --deadline-ms N     Abort after N ms (default ${DEFAULT_DEADLINE_MS})
   --capture           Also store the full request and response for evaluation
   --dry-run           Validate and route without calling a provider
+
+auth options:
+  login               Sign in through the browser (OAuth 2.1 authorization code + PKCE);
+                      needs an interactive terminal
+  status              Print the stored sign-in's metadata as JSON (never token values)
+  logout              Revoke the refresh token when supported and delete the token file
+  --org ORG           Remote organization (or the one matching the working directory)
+  --config FILE       Config file
+
+Remote organizations (mode = "remote" in config):
+  eval, eval-files, extract, route, and feedback call the organization's url
+  with the token from "decide auth login". Files, --bind, --set-file, and
+  --state-file are read locally. --dry-run sends no evidence: it needs the
+  network only for GET /v2/route when neither --provider/--model nor the route
+  cached at login names the target. --capture is refused, and --deadline-ms
+  must be at most 90000. A missing or rejected sign-in exits 3.
 `;
 
 export type CliDeps = {
@@ -108,6 +142,16 @@ export type CliDeps = {
   /** Build the resolver for a config path (undefined means the default). */
   readonly loadRouter: (configPath: string | undefined) => Promise<RouteResolver>;
   readonly loadExtractRouter?: (configPath: string | undefined) => Promise<ExtractRouteResolver>;
+  /**
+   * Load the config for a path (undefined means the default), to detect
+   * remote organizations. Without it every organization is treated as local.
+   */
+  readonly loadConfig?: (configPath: string | undefined) => Promise<Config>;
+  /** HTTP and auth effects for remote organizations and `decide auth`. */
+  readonly remote?: RemoteDeps & {
+    /** Whether `decide auth login` may open a browser. Default: stdin and stderr are TTYs. */
+    readonly isInteractive?: () => boolean;
+  };
   readonly recorder: Recorder;
   /** Monotonic milliseconds, for timing. */
   readonly now: () => number;
@@ -279,13 +323,44 @@ async function record(
   return warnings.length === envelope.warnings.length ? envelope : { ...envelope, warnings };
 }
 
-async function runEval(argv: readonly string[], deps: CliDeps): Promise<{ envelope: Envelope; code: number }> {
+/**
+ * The remote organization this call routes to, or null for a local one (see
+ * resolveRemoteOrg: config or routing failures fall back to the local path).
+ */
+function remoteOrgFor(options: RoutingOptions, deps: CliDeps): Promise<ResolvedRemote | null> {
+  return resolveRemoteOrg(deps.loadConfig, options.config, routeRequest(options, deps.cwd));
+}
+
+function remoteClient(remote: ResolvedRemote, deps: CliDeps): RemoteClient {
+  return new RemoteClient(remote.org, deps.remote ?? {});
+}
+
+/** What `decide eval` prints and returns. */
+type EvalRun = {
+  readonly output: Record<string, unknown>;
+  readonly error: Envelope["error"];
+  readonly code: number;
+};
+
+function evalRunOf(envelope: Envelope, code: number): EvalRun {
+  return { output: publicEnvelope(envelope), error: envelope.error, code };
+}
+
+async function runEval(argv: readonly string[], deps: CliDeps): Promise<EvalRun> {
   const started = deps.now();
   const decisionId = deps.newId();
   let records: readonly BindRecord[] = [];
   let local: LocalPacket;
+  let remote: ResolvedRemote | null = null;
   try {
     const options = parseEvalOptions(argv);
+    remote = await remoteOrgFor(options, deps);
+    if (remote !== null) {
+      if (options.capture) {
+        throw new DecideError("invalid_input", "--capture is not available for a remote organization; the service stores no request text");
+      }
+      checkRemoteDeadline(options.deadlineMs);
+    }
     const raw = parseRequestText(decodeRequest(await readRequestBytes(options.request, deps)));
     const binds = options.binds.map(parseBind);
     let body = raw;
@@ -311,39 +386,165 @@ async function runEval(argv: readonly string[], deps: CliDeps): Promise<{ envelo
       request_sha256: null,
     };
     const loggedAt = deps.clock();
-    return { envelope: await record(envelope, [logEntryFor(envelope, null, loggedAt)], null, deps), code: exitCodeFor(error.category) };
+    return evalRunOf(await record(envelope, [logEntryFor(envelope, null, loggedAt)], null, deps), exitCodeFor(error.category));
   }
-  const { options, body, sources } = local;
-  const packet = await evalPacket(
-    {
-      request: body,
-      ...(sources === undefined ? {} : { set_toml: sources.setToml, profiles_toml: sources.profilesToml }),
-      bindings_meta: records.map(({ path, sha256, bytes }) => ({ path, sha256, bytes })),
-      ...optional("org", options.org),
-      ...optional("provider", options.provider),
-      ...optional("model", options.model),
-      deadline_ms: options.deadlineMs,
-      dry_run: options.dryRun,
-    },
-    {
-      resolve: lazyRouter(() => deps.loadRouter(options.config)),
-      cwd: deps.cwd,
-      now: deps.now,
-      clock: deps.clock,
-      newId: () => decisionId,
-      startedAt: started,
-      ...(sources === undefined ? {} : { setLabels: sources.labels }),
-    },
-  );
+  if (remote !== null) return runRemoteEval(remote, local, decisionId, started, deps);
+  const { options, sources } = local;
+  const packet = await evalPacket(packetInput(local), {
+    resolve: lazyRouter(() => deps.loadRouter(options.config)),
+    cwd: deps.cwd,
+    now: deps.now,
+    clock: deps.clock,
+    newId: () => decisionId,
+    startedAt: started,
+    ...(sources === undefined ? {} : { setLabels: sources.labels }),
+  });
   const envelope: Envelope = restoreBindingFiles(packet.envelope, records);
   const code = envelope.error === null ? 0 : exitCodeFor(envelope.error.category);
+  return evalRunOf(await record(envelope, packet.logEntries, options.capture ? { request: packet.request } : null, deps), code);
+}
+
+function bindingMetas(records: readonly BindRecord[]): { path: string; sha256: string; bytes: number }[] {
+  return records.map(({ path, sha256, bytes }) => ({ path, sha256, bytes }));
+}
+
+function packetInput(local: LocalPacket): Parameters<typeof evalPacket>[0] {
+  const { options, body, records, sources } = local;
   return {
-    envelope: await record(envelope, packet.logEntries, options.capture ? { request: packet.request } : null, deps),
-    code,
+    request: body,
+    ...(sources === undefined ? {} : { set_toml: sources.setToml, profiles_toml: sources.profilesToml }),
+    bindings_meta: bindingMetas(records),
+    ...optional("org", options.org),
+    ...optional("provider", options.provider),
+    ...optional("model", options.model),
+    deadline_ms: options.deadlineMs,
+    dry_run: options.dryRun,
   };
 }
 
+/**
+ * `decide eval` for a remote organization. The packet is first validated
+ * locally by the same evalPacket code path, so invalid input never reaches the
+ * network and fails exactly as in local mode. A dry run stops there (its route
+ * comes from flags, cached defaults, or the evidence-free GET /v2/route). A
+ * live call sends the packet, appends the returned log entries locally,
+ * restores binding file paths, and prints only the envelope.
+ */
+async function runRemoteEval(
+  remote: ResolvedRemote,
+  local: LocalPacket,
+  decisionId: string,
+  started: number,
+  deps: CliDeps,
+): Promise<EvalRun> {
+  const { options, body, records, sources } = local;
+  const client = remoteClient(remote, deps);
+  let handedOff = false;
+  const resolve: RouteResolver = async () => {
+    if (options.dryRun) {
+      const target = await remoteTarget(client, { ...optional("provider", options.provider), ...optional("model", options.model) }, "eval");
+      return remoteDryRunRoute(remote.org.name, target, remote.reason);
+    }
+    handedOff = true;
+    throw new DecideError("internal", "remote evaluation hand-off");
+  };
+  const packet = await evalPacket(packetInput(local), {
+    resolve,
+    cwd: deps.cwd,
+    now: deps.now,
+    clock: deps.clock,
+    newId: () => decisionId,
+    startedAt: started,
+    ...(sources === undefined ? {} : { setLabels: sources.labels }),
+  });
+  if (!handedOff) {
+    // A local validation failure or an offline dry run: same envelope and log as local mode.
+    const envelope: Envelope = restoreBindingFiles(packet.envelope, records);
+    const code = envelope.error === null ? 0 : exitCodeFor(envelope.error.category);
+    return evalRunOf(await record(envelope, packet.logEntries, null, deps), code);
+  }
+  try {
+    const result = await client.eval({
+      request: body,
+      ...(sources === undefined ? {} : { set_toml: sources.setToml, profiles_toml: sources.profilesToml }),
+      ...optional("provider", options.provider),
+      ...optional("model", options.model),
+      deadline_ms: options.deadlineMs,
+      bindings_meta: bindingMetas(records),
+    });
+    const { envelope } = result;
+    // Only bindings change: each local record gets its file path back, in place.
+    const restored: Record<string, unknown> = restoreBindingFiles(envelope, records);
+    const warnings = await appendLogEntries(result.logEntries, deps);
+    const output = warnings.length === 0 ? restored : { ...restored, warnings: [...envelope.warnings, ...warnings] };
+    return { output, error: envelope.error, code: envelope.error === null ? 0 : exitCodeFor(envelope.error.category) };
+  } catch (thrown) {
+    const error = asDecideError(thrown);
+    const digest = requestDigest(packet.request);
+    const envelope: Envelope = {
+      ...unresolvedEnvelope(
+        {
+          decisionId,
+          org: remote.org.name,
+          provider: options.provider ?? null,
+          model: options.model ?? null,
+          bindings: records,
+          warnings: [],
+          timingMs: Math.round(deps.now() - started),
+        },
+        error,
+      ),
+      set: packet.envelope.set,
+      request_sha256: digest,
+    };
+    return evalRunOf(await record(envelope, [logEntryFor(envelope, digest, deps.clock())], null, deps), exitCodeFor(error.category));
+  }
+}
+
+/** Append log entries returned by a remote service; a failure only adds a warning. */
+async function appendLogEntries(entries: readonly LogEntry[], deps: CliDeps, label = ""): Promise<string[]> {
+  const warnings: string[] = [];
+  for (const entry of entries) {
+    try {
+      await deps.recorder.log(entry);
+    } catch (error) {
+      const prefix = entry.role === "primary" ? "log_unavailable" : "shadow_log_unavailable";
+      warnings.push(`${prefix}${label}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  return warnings;
+}
+
 const DECISION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** A missing config file means "no remote organizations" for feedback, as before remote mode existed. */
+function isMissingConfig(error: unknown): boolean {
+  const cause = error instanceof DecideError ? (error.cause as { code?: unknown } | undefined) : undefined;
+  return cause?.code === "ENOENT";
+}
+
+/**
+ * Feedback on a decision logged by a remote organization goes to the service
+ * first (POST /v2/feedback); the local append follows only if it succeeds.
+ */
+async function postRemoteFeedback(
+  org: string,
+  configPath: string | undefined,
+  body: RemoteFeedbackBody,
+  deps: CliDeps,
+): Promise<void> {
+  if (deps.loadConfig === undefined) return;
+  let config: Config;
+  try {
+    config = await deps.loadConfig(configPath);
+  } catch (error) {
+    if (isMissingConfig(error)) return;
+    throw error;
+  }
+  const configured = orgNamed(config, org);
+  if (configured === undefined || !isRemoteOrg(configured)) return;
+  await remoteClient({ org: configured, reason: "decision log" }, deps).feedback(body);
+}
 
 async function runFeedback(argv: readonly string[], deps: CliDeps): Promise<number> {
   try {
@@ -361,6 +562,7 @@ async function runFeedback(argv: readonly string[], deps: CliDeps): Promise<numb
           label: { type: "string" },
           source: { type: "string" },
           "request-sha256": { type: "string" },
+          config: { type: "string" },
         },
       }),
     );
@@ -432,6 +634,18 @@ async function runFeedback(argv: readonly string[], deps: CliDeps): Promise<numb
         label: label as boolean | string | number | null,
         source: values.source,
       };
+      await postRemoteFeedback(
+        entry.org,
+        values.config,
+        {
+          decision_id: id,
+          question: entry.question,
+          label: entry.label,
+          source: entry.source,
+          request_sha256: entry.request_sha256,
+        },
+        deps,
+      );
       await write(entry);
       deps.write(`${JSON.stringify({ recorded: entry })}\n`);
       return 0;
@@ -460,6 +674,12 @@ async function runFeedback(argv: readonly string[], deps: CliDeps): Promise<numb
       expected: expected as ExpectedOutcome,
       ...(values.note === undefined ? {} : { note: values.note.slice(0, 200) }),
     };
+    await postRemoteFeedback(
+      entry.org,
+      values.config,
+      { decision_id: id, expected: entry.expected, ...(entry.note === undefined ? {} : { note: entry.note }) },
+      deps,
+    );
     await deps.recorder.feedback(entry);
     deps.write(`${JSON.stringify({ recorded: entry })}\n`);
     return 0;
@@ -477,6 +697,7 @@ async function runExtract(argv: readonly string[], deps: CliDeps): Promise<numbe
   let body: unknown;
   let values: Record<string, unknown>;
   let deadlineMs = DEFAULT_DEADLINE_MS;
+  let remote: ResolvedRemote | null = null;
   try {
     ({ values } = strictly(() =>
       parseArgs({
@@ -498,6 +719,8 @@ async function runExtract(argv: readonly string[], deps: CliDeps): Promise<numbe
         throw new DecideError("invalid_input", `--deadline-ms must be an integer from 1 to ${MAX_DEADLINE_MS}`);
       }
     }
+    remote = await remoteOrgFor(routingFrom(values), deps);
+    if (remote !== null) checkRemoteDeadline(deadlineMs);
     const raw = parseRequestText(decodeRequest(await readRequestBytes(values.request as string | undefined, deps)));
     body = raw;
     if (values["state-file"] !== undefined) {
@@ -533,6 +756,9 @@ async function runExtract(argv: readonly string[], deps: CliDeps): Promise<numbe
     return exitCodeFor(error.category);
   }
   const options = routingFrom(values);
+  if (remote !== null) {
+    return runRemoteExtract(remote, body, options, deadlineMs, values["dry-run"] === true, decisionId, started, deps);
+  }
   const loadExtract = deps.loadExtractRouter;
   const { envelope } = await extractPacket(
     {
@@ -565,12 +791,104 @@ async function runExtract(argv: readonly string[], deps: CliDeps): Promise<numbe
   return 0;
 }
 
+/** Never called: an extraction dry run returns before it touches the client. */
+const OFFLINE_CLAIRIC = Object.freeze({}) as unknown as ClairicClient;
+
+/**
+ * `decide extract` for a remote organization: local validation (including the
+ * 16 text-field cap) through the same extractPacket path, then either the
+ * offline dry-run envelope or POST /v2/extract.
+ */
+async function runRemoteExtract(
+  remote: ResolvedRemote,
+  body: unknown,
+  options: RoutingOptions,
+  deadlineMs: number,
+  dryRun: boolean,
+  decisionId: string,
+  started: number,
+  deps: CliDeps,
+): Promise<number> {
+  const client = remoteClient(remote, deps);
+  let handedOff = false;
+  const print = (envelope: ExtractEnvelope): number => {
+    deps.write(`${JSON.stringify(envelope)}\n`);
+    if (envelope.error === null) return 0;
+    deps.writeError(`decide: ${envelope.error.category}: ${envelope.error.message}\n`);
+    return exitCodeFor(envelope.error.category);
+  };
+  const { envelope } = await extractPacket(
+    {
+      request: body,
+      ...optional("provider", options.provider),
+      ...optional("model", options.model),
+      deadline_ms: deadlineMs,
+      dry_run: dryRun,
+    },
+    {
+      resolveExtract: async () => {
+        if (options.provider !== undefined && options.provider !== "clairic") {
+          throw new DecideError("policy", `extract supports only provider "clairic"; got "${options.provider}"`);
+        }
+        checkRemoteTextFields(body);
+        if (dryRun) {
+          const target = await remoteTarget(client, { provider: "clairic", ...optional("model", options.model) }, "extract");
+          if (!isClairicModel(target.model)) throw new DecideError("policy", `model "${target.model}" is not a Clairic model`);
+          return { org: remote.org.name, client: OFFLINE_CLAIRIC, model: target.model, reason: remote.reason };
+        }
+        validateExtractForClairic(validateExtractRequest(body));
+        handedOff = true;
+        throw new DecideError("internal", "remote extraction hand-off");
+      },
+      cwd: deps.cwd,
+      now: deps.now,
+      clock: deps.clock,
+      newId: () => decisionId,
+      startedAt: started,
+    },
+  );
+  if (!handedOff) return print(envelope);
+  try {
+    return print(
+      await client.extract({
+        request: body,
+        ...optional("provider", options.provider),
+        ...optional("model", options.model),
+        deadline_ms: deadlineMs,
+      }),
+    );
+  } catch (thrown) {
+    const error = asDecideError(thrown);
+    return print(
+      unresolvedExtractEnvelope(
+        {
+          decisionId,
+          org: remote.org.name,
+          model: options.model ?? null,
+          requestSha256: extractRequestDigest(validateExtractRequest(body)),
+          timingMs: Math.round(deps.now() - started),
+        },
+        error,
+      ),
+    );
+  }
+}
+
 async function runRoute(argv: readonly string[], deps: CliDeps): Promise<number> {
   try {
     const { values } = strictly(() =>
       parseArgs({ args: [...argv], allowPositionals: false, strict: true, options: ROUTING_OPTIONS }),
     );
     const options = routingFrom(values);
+    const remote = await remoteOrgFor(options, deps);
+    if (remote !== null) {
+      const route = await remoteClient(remote, deps).route({
+        ...optional("provider", options.provider),
+        ...optional("model", options.model),
+      });
+      deps.write(`${JSON.stringify(route)}\n`);
+      return 0;
+    }
     if (options.provider === "clairic") {
       if (deps.loadExtractRouter === undefined) {
         throw new DecideError("policy", "extract routing is not configured; no provider is available");
@@ -587,6 +905,58 @@ async function runRoute(argv: readonly string[], deps: CliDeps): Promise<number>
     deps.write(
       `${JSON.stringify({ org: route.org, provider: route.provider.name, model: route.model, reason: route.reason })}\n`,
     );
+    return 0;
+  } catch (thrown) {
+    const error = asDecideError(thrown);
+    deps.write(`${JSON.stringify({ error: { category: error.category, message: error.message } })}\n`);
+    deps.writeError(`decide: ${error.category}: ${error.message}\n`);
+    return exitCodeFor(error.category);
+  }
+}
+
+const AUTH_ACTIONS = new Set(["login", "status", "logout"]);
+
+async function runAuth(argv: readonly string[], deps: CliDeps): Promise<number> {
+  try {
+    const { values, positionals } = strictly(() =>
+      parseArgs({
+        args: [...argv],
+        allowPositionals: true,
+        strict: true,
+        options: { org: { type: "string" }, config: { type: "string" } },
+      }),
+    );
+    const [action, ...extra] = positionals;
+    if (action === undefined || !AUTH_ACTIONS.has(action) || extra.length > 0) {
+      throw new DecideError("invalid_input", "usage: decide auth login|status|logout --org ORG");
+    }
+    if (deps.loadConfig === undefined) throw new DecideError("policy", "decide auth needs a config file");
+    const config = await deps.loadConfig(values.config);
+    const { org } = resolveOrg(config, { cwd: deps.cwd, ...optional("org", values.org) });
+    if (!isRemoteOrg(org)) {
+      throw new DecideError(
+        "policy",
+        `org "${org.name}" is not a remote organization (mode = "remote"); decide auth applies only to remote organizations`,
+      );
+    }
+    const authOrg: RemoteOrg = { name: org.name, url: org.url, tokenFile: org.tokenFile };
+    const authDeps: AuthDeps = {
+      ...(deps.remote?.fetch === undefined ? {} : { fetch: deps.remote.fetch }),
+      ...deps.remote?.auth,
+    };
+    let result: unknown;
+    if (action === "login") {
+      const interactive = deps.remote?.isInteractive ?? (() => process.stdin.isTTY === true && process.stderr.isTTY === true);
+      if (!interactive()) {
+        throw new DecideError("policy", `decide auth login needs an interactive terminal (org "${org.name}")`);
+      }
+      result = await login(authOrg, authDeps);
+    } else if (action === "status") {
+      result = await authStatus(authOrg, authDeps);
+    } else {
+      result = await logout(authOrg, authDeps);
+    }
+    deps.write(`${JSON.stringify(result)}\n`);
     return 0;
   } catch (thrown) {
     const error = asDecideError(thrown);
@@ -748,6 +1118,7 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
     "route",
     "feedback",
     "set-info",
+    "auth",
     "version",
   ]);
   if (command !== undefined && knownCommands.has(command) && hasHelpFlag(rest)) {
@@ -756,10 +1127,10 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
   }
   switch (command) {
     case "eval": {
-      const { envelope, code } = await runEval(rest, deps);
-      deps.write(`${JSON.stringify(publicEnvelope(envelope))}\n`);
-      if (envelope.error !== null) {
-        deps.writeError(`decide: ${envelope.error.category}: ${envelope.error.message}\n`);
+      const { output, error, code } = await runEval(rest, deps);
+      deps.write(`${JSON.stringify(output)}\n`);
+      if (error !== null) {
+        deps.writeError(`decide: ${error.category}: ${error.message}\n`);
       }
       return code;
     }
@@ -780,6 +1151,8 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
       return runFeedback(rest, deps);
     case "set-info":
       return runSetInfo(rest, deps);
+    case "auth":
+      return runAuth(rest, deps);
     case "version":
     case "--version":
       deps.write(`${JSON.stringify({ name: "decide", version: VERSION })}\n`);
@@ -796,6 +1169,10 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
   }
 }
 
+function configPathOf(configPath: string | undefined): string {
+  return configPath ?? process.env.DECIDE_CONFIG ?? defaultConfigPath();
+}
+
 export function defaultDeps(): CliDeps {
   return {
     readStdin: () => Bun.stdin.bytes(),
@@ -806,10 +1183,10 @@ export function defaultDeps(): CliDeps {
     writeError: (text) => {
       process.stderr.write(text);
     },
-    loadRouter: async (configPath) =>
-      configRouter(await loadConfig(configPath ?? process.env.DECIDE_CONFIG ?? defaultConfigPath())),
-    loadExtractRouter: async (configPath) =>
-      configExtractRouter(await loadConfig(configPath ?? process.env.DECIDE_CONFIG ?? defaultConfigPath())),
+    loadRouter: async (configPath) => configRouter(await loadConfig(configPathOf(configPath))),
+    loadExtractRouter: async (configPath) => configExtractRouter(await loadConfig(configPathOf(configPath))),
+    loadConfig: (configPath) => loadConfig(configPathOf(configPath)),
+    remote: {},
     recorder: fileRecorder(defaultStateDir()),
     now: () => performance.now(),
     clock: () => new Date(),

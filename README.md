@@ -27,6 +27,7 @@ decide extract --request EXTRACT.json [--state-file FILE] [--org ORG] [--dry-run
 decide set-info --set-file SET.toml
 decide route [--org ORG] [--provider NAME]
 decide feedback --id DECISION_ID --expected proceed
+decide auth login|status|logout --org ORG   # remote organizations only
 ```
 
 Use the existing `gemini` and `clef` providers for [Gemini Decision 2](https://aistudio.google.com/docs/models/gemini-decision-2.md) and [Clef 2](https://developers.cloudflare.com/workers-ai/models/clef-2/). Pass the same flags to `route`, `eval`, and `eval-files` to override the configured model for one call.
@@ -49,6 +50,18 @@ Supported environment variables:
 
 An organization may instead set `mode = "remote"` with a `url` (https, or http on `127.0.0.1`/`localhost` for local tests), an optional `token_file` (default `~/.config/agent-decisions/tokens/<org>/token.json`), and `paths`. A remote organization must not also configure providers; local and remote organizations can share one config file. `--capture` cannot be combined with `--dry-run` (exit 2).
 
+## Remote Organizations
+
+A remote organization sends packets to a hosted decisions service instead of calling providers with local keys. Sign in once per organization in an interactive terminal; other commands refresh the token without a browser and exit 3 with a login hint when a new sign-in is needed:
+
+```sh
+decide auth login --org hosted     # OAuth 2.1 + PKCE in the browser; caches the default route
+decide auth status --org hosted    # token metadata as JSON (never token values)
+decide auth logout --org hosted
+```
+
+`eval`, `eval-files`, `extract`, `route`, and `feedback` keep their flags and stdout contract. Files, `--bind`, `--set-file`, and `--state-file` are read and validated locally; only the resolved packet is sent, and binding metadata never includes local file paths. Returned primary and shadow log entries are appended to the local decision log, so `feedback` and `scripts/retune.ts` work unchanged. `--dry-run` sends no evidence: it uses `--provider`/`--model` or the route cached at login, and calls the evidence-free `GET /v2/route` only when neither is available. Remote calls refuse `--capture` and `--deadline-ms` above 90000 (exit 2), and `extract` accepts at most 16 `type: "text"` fields. See [Remote organizations](docs/interface-v2.md#remote-organizations) for the wire contract and HTTP error mapping.
+
 ## Library: `agent-decisions/core`
 
 `agent-decisions/core` (`src/core.ts`) is the filesystem-free, Bun-free API for hosted services. It runs on Bun and on Node.js 26 with type stripping and has no runtime dependencies. Build a `Config` in memory, route with `configRouter(config, { env, readKey, http: { redactErrorBody: true } })` (the default `readKey` fails closed with `policy: missing provider secret`), call `evalPacket` or `extractPacket` with set TOML text and binding metadata, and render evaluation envelopes with `publicEnvelope`. `tests/core-guard.test.ts` rejects any `Bun` global or `node:fs` import reachable from the module, and `bun run test:node` runs its Node.js tests.
@@ -57,7 +70,7 @@ An organization may instead set `mode = "remote"` with a `url` (https, or http o
 
 `decide compare --request STUDY.json` evaluates recorded binary judges, reviewer, and cascade results offline, separately by cohort. Missing review outcomes stay unknown.
 
-`scripts/calibrate.ts` (`check`, `run`, `report`, `sample`) and `scripts/retune.ts` take `--suite DIR`, a trusted directory whose `suite.ts` module follows [scripts/suite.ts](scripts/suite.ts).
+`scripts/calibrate.ts` (`check`, `run`, `report`, `sample`) and `scripts/retune.ts` take `--suite DIR`, a trusted directory whose `suite.ts` module follows [scripts/suite.ts](scripts/suite.ts). `run` evaluates a suite model whose organization is remote through the hosted service, paced to at most 2 requests per second with HTTP 429 retry and backoff.
 
 ## Development
 
