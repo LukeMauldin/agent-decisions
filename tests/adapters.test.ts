@@ -345,3 +345,46 @@ describe("Clairic adapter", () => {
     );
   });
 });
+
+describe("upstream values in validation errors", () => {
+  test("an unknown answer type is reported without repeating the upstream value", () => {
+    const error = (() => {
+      try {
+        parseOpenAiAnswers([{ type: "CANARY-STATE-TEXT", name: "route" }]);
+      } catch (e) {
+        return e as DecideError;
+      }
+      throw new Error("expected a rejection");
+    })();
+    expect(error.category).toBe("invalid_response");
+    expect(error.message).toContain("is not a known answer type");
+    expect(error.message).not.toContain("CANARY");
+  });
+
+  test("with redactErrorBody, a malformed 2xx answer map loses upstream keys and values", async () => {
+    const redacted = new JevProvider({ key: "jev-test-key", url: `${base()}/v1/systemone`, redactErrorBody: true });
+    const error = await call(redacted, "jev-1.13.0", { answers: { "CANARY-KEY": { type: "noul", noul: "CANARY-VALUE" } } }).catch(
+      (e: unknown) => e as DecideError,
+    );
+    expect(error).toBeInstanceOf(DecideError);
+    expect((error as DecideError).category).toBe("invalid_response");
+    expect((error as DecideError).message).not.toContain("CANARY");
+    const openai = new OpenAiProvider({ key: "oa-test-key", url: `${base()}/v1/decisions`, redactErrorBody: true });
+    const second = await call(openai, "gpt-6-luna", { answers: [{ type: "choice", name: "CANARY-NAME", choice: 1 }] }).catch(
+      (e: unknown) => e as DecideError,
+    );
+    expect((second as DecideError).message).not.toContain("CANARY");
+  });
+
+  test("a choice outside the question's options is reported without the upstream value", async () => {
+    const raw = structuredClone(jevRaw) as { answers: Record<string, Record<string, unknown>> };
+    const choice = Object.entries(raw.answers).find(([, answer]) => answer.type === "choice");
+    if (choice === undefined) throw new Error("fixture has no choice answer");
+    choice[1].choice = "CANARY-CHOICE";
+    const error = await call(new JevProvider({ key: "k", url: `${base()}/v1/systemone` }), "jev-1.13.0", raw).catch(
+      (e: unknown) => e as DecideError,
+    );
+    expect((error as DecideError).message).toContain("is not an option");
+    expect((error as DecideError).message).not.toContain("CANARY");
+  });
+});

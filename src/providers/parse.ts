@@ -55,6 +55,25 @@ export function parseUsage(value: unknown): Usage | null {
 }
 
 /**
+ * Run a parser over an untrusted provider body. With `redact`, a validation
+ * failure keeps its category but loses its message, which can quote upstream
+ * keys or values (hosted runtimes, `redactErrorBody`).
+ */
+export function parseUpstream<T>(redact: boolean, parse: () => T): T {
+  if (!redact) return parse();
+  try {
+    return parse();
+  } catch (error) {
+    if (error instanceof DecideError) {
+      throw new DecideError(error.category, "provider response failed validation (details redacted)", {
+        outcomeUnknown: error.outcomeUnknown,
+      });
+    }
+    throw error;
+  }
+}
+
+/**
  * Parse the System One answer map shared by Jev, Clef, and Gemini:
  * `{id: {type: "choice"|"score"|"noul", ...}}`. Score probabilities are keyed
  * by level index, matching the standard format.
@@ -88,7 +107,8 @@ export function parseSystemOneAnswers(value: unknown): Record<string, ProviderAn
         };
         break;
       default:
-        throw bad(`${where}.type ${JSON.stringify(raw.type)} is not a known answer type`);
+        // The upstream value is not repeated: provider bodies are untrusted and may echo request text.
+        throw bad(`${where}.type is not a known answer type`);
     }
   }
   return answers;

@@ -191,6 +191,9 @@ export function startFakeServer(options: FakeOptions = {}): FakeServer {
           const auth = request.headers.get("authorization") ?? "";
           state.routeCalls.push(auth);
           if (!accessTokens.has(auth.replace(/^Bearer /, ""))) return json(401, { error: "invalid_token" });
+          if (new URL(request.url).searchParams.get("provider") === "clairic") {
+            return json(200, { org: "fake", provider: "clairic", model: "@cf/cloudflare/clairic", reason: "--provider", kind: "extract" });
+          }
           return json(200, { org: "fake", provider: "clef", model: "clef-2", reason: "server default" });
         }
         default:

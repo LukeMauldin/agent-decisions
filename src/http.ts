@@ -139,6 +139,7 @@ export async function postJson(
   try {
     return { status: response.status, body: JSON.parse(text) as unknown, text };
   } catch (error) {
-    throw new DecideError("invalid_response", "provider response is not JSON", { cause: error });
+    // A SyntaxError message quotes the body, so it is dropped when bodies are redacted.
+    throw new DecideError("invalid_response", "provider response is not JSON", options.redactErrorBody === true ? {} : { cause: error });
   }
 }

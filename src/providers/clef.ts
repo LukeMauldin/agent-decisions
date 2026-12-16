@@ -2,7 +2,7 @@ import { DecideError } from "../errors.ts";
 import { postJson } from "../http.ts";
 import type { NativeRequest } from "../types.ts";
 import type { ProviderLimits } from "../validate.ts";
-import { bad, isRecord, parseSystemOneAnswers, parseUsage } from "./parse.ts";
+import { bad, isRecord, parseSystemOneAnswers, parseUpstream, parseUsage } from "./parse.ts";
 import type { Provider, ProviderCallContext, ProviderResult } from "./types.ts";
 
 export const CLEF_MODELS = ["clef", "clef-flash", "clef-2"] as const;
@@ -84,7 +84,7 @@ export class ClefProvider implements Provider {
     });
     const result = unwrap(response.body, this.redactErrorBody);
     return {
-      answers: parseSystemOneAnswers(result.answers),
+      answers: parseUpstream(this.redactErrorBody, () => parseSystemOneAnswers(result.answers)),
       model: typeof result.model === "string" ? result.model : context.model,
       usage: parseUsage(result.usage),
     };

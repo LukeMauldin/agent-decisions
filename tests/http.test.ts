@@ -83,6 +83,24 @@ describe("postJson", () => {
     );
     expect((error as DecideError).category).toBe("invalid_response");
   });
+
+  test("with redactErrorBody, a non-JSON success body leaves no SyntaxError cause", async () => {
+    const fetchImpl = (async () => new Response("CANARY-STATE-TEXT {", { status: 200 })) as unknown as typeof fetch;
+    const plain = (await postJson("https://example.invalid", { headers: {}, body: {}, signal: live, fetchImpl }).catch(
+      (e: unknown) => e,
+    )) as DecideError;
+    expect(plain.cause).toBeInstanceOf(SyntaxError);
+    const redacted = (await postJson("https://example.invalid", {
+      headers: {},
+      body: {},
+      signal: live,
+      fetchImpl,
+      redactErrorBody: true,
+    }).catch((e: unknown) => e)) as DecideError;
+    expect(redacted.category).toBe("invalid_response");
+    expect(redacted.cause).toBeUndefined();
+    expect(redacted.message).not.toContain("CANARY");
+  });
 });
 
 describe("readKeyFile", () => {

@@ -1,13 +1,14 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getAccessToken } from "../src/auth.ts";
 import { main, type CliDeps } from "../src/cli.ts";
 import { isRemoteOrg, parseConfig, type RemoteOrgConfig } from "../src/config.ts";
+import { fileRecorder } from "../src/file-recorder.ts";
 import type { FeedbackEntry, LogEntry, QuestionFeedbackEntry, Recorder } from "../src/log.ts";
 import { FakeProvider, type FakeStep } from "../src/providers/fake.ts";
-import { pacer, RemoteClient } from "../src/remote.ts";
+import { pacer, parseEvalResponse, RemoteClient } from "../src/remote.ts";
 import type { Route, RouteResolver } from "../src/route.ts";
 import type { NativeRequest } from "../src/types.ts";
 import { remoteCall } from "../scripts/calibrate.ts";
@@ -132,7 +133,7 @@ function setup(
         expires_at: Math.floor(Date.now() / 1000) + 3600,
         token_endpoint: `${remote.origin}/token`,
         client_id: "decide-cli",
-        resource: remote.origin,
+        resource: options.url ?? remote.origin,
         issuer: remote.origin,
         route_defaults: null,
         obtained_at: 0,
@@ -267,7 +268,6 @@ describe("remote eval (live)", () => {
       ["eval", "--org", "acme", "--capture"],
       ["eval", "--org", "acme", "--deadline-ms", "90001"],
       ["eval", "--org", "acme", "--dry-run", "--capture"],
-      ["eval", "--org", "acme", "--dry-run", "--deadline-ms", "90001"],
     ]) {
       const run = await cli(argv, { harness: h });
       expect(run.code).toBe(2);
@@ -576,6 +576,173 @@ describe("remote eval-files, extract, route, feedback", () => {
       source: "review",
       request_sha256: sha,
     });
+  });
+});
+
+/** A hand-built `POST /v2/eval` answer with one primary log entry. */
+function evalReply(
+  options: {
+    readonly org?: string;
+    readonly logOrg?: unknown;
+    readonly ts?: unknown;
+    readonly error?: { category: string; message: string } | null;
+    readonly bindings?: unknown[];
+  } = {},
+) {
+  const error = options.error ?? null;
+  const bindings = options.bindings ?? [];
+  return {
+    status: 200,
+    body: {
+      envelope: {
+        schema_version: 2,
+        decision_id: SERVER_DECISION_ID,
+        org: options.org ?? "acme",
+        provider: "fake",
+        model: "fake-1",
+        set: null,
+        status: error === null ? "answered" : "unresolved",
+        outcome: null,
+        answers: {},
+        bindings,
+        warnings: [],
+        error,
+        outcome_unknown: false,
+      },
+      log_entries: [
+        {
+          ts: options.ts ?? SERVER_CLOCK.toISOString(),
+          decision_id: SERVER_DECISION_ID,
+          role: "primary",
+          org: options.logOrg ?? "acme",
+          set: null,
+          provider: "fake",
+          model: "fake-1",
+          outcome: null,
+          shadow: false,
+          answers: {},
+          timing_ms: 1,
+          error_category: error?.category ?? null,
+          outcome_unknown: false,
+          request_sha256: null,
+          bindings,
+        },
+      ],
+    },
+  };
+}
+
+describe("review hardening", () => {
+  test("a server-chosen org never picks the local state directory", async () => {
+    const h = setup();
+    const state = join(mkdtempSync(join(root, "state-")), "a", "b");
+    h.remote.replies.push(evalReply({ org: "other", logOrg: "../../escape" }));
+    const run = await cli(["eval", "--org", "acme"], { harness: h, recorder: fileRecorder(state) as unknown as MemoryRecorder });
+    expect(run.code).toBe(0);
+    expect(run.json.org).toBe("acme");
+    expect(run.json.warnings).toEqual([]);
+    expect(readdirSync(state)).toEqual(["acme"]);
+    expect(existsSync(join(state, "..", "..", "escape"))).toBe(false);
+    const logged = JSON.parse(readFileSync(join(state, "acme", "decisions.jsonl"), "utf8").trim());
+    expect(logged.org).toBe("acme");
+  });
+
+  test("log entries carry the configured org even when the service reports another", () => {
+    const parsed = parseEvalResponse(evalReply({ org: "kidstrong", logOrg: "kidstrong" }).body, { org: "ks" });
+    expect(parsed.envelope.org).toBe("ks");
+    expect(parsed.logEntries.map((e) => e.org)).toEqual(["ks"]);
+  });
+
+  test("a far-future server timestamp is replaced by the local time; a non-ISO one is malformed", async () => {
+    const now = Date.parse("2026-12-16T00:00:00Z");
+    const future = parseEvalResponse(evalReply({ ts: "2999-01-01T00:00:00.000Z" }).body, { org: "acme", now });
+    expect(future.logEntries[0]?.ts).toBe("2026-12-16T00:00:00.000Z");
+    const skewed = parseEvalResponse(evalReply({ ts: "2026-12-16T00:01:00.000Z" }).body, { org: "acme", now });
+    expect(skewed.logEntries[0]?.ts).toBe("2026-12-16T00:01:00.000Z");
+    for (const ts of ["yesterday", "2026-13-45T99:99:99Z", "2026-12-16", 1_700_000_000]) {
+      expect(() => parseEvalResponse(evalReply({ ts }).body, { org: "acme", now })).toThrow("malformed");
+    }
+    const h = setup();
+    h.remote.replies.push(evalReply({ ts: "../../x" }));
+    const run = await cli(["eval", "--org", "acme"], { harness: h });
+    expect(run.code).toBe(7);
+  });
+
+  test("an error envelope with bindings: [] reports the server's category, not a binding mismatch", async () => {
+    const h = setup();
+    const files = { "summary.txt": summary };
+    h.remote.replies.push(evalReply({ error: { category: "policy", message: "missing provider secret" } }));
+    const run = await cli(["eval", "--org", "acme", "--bind", "notes=summary.txt"], { harness: h, files });
+    expect(run.code).toBe(3);
+    expect((run.json.error as { category: string }).category).toBe("policy");
+    // A successful envelope must still echo exactly the bindings that were sent.
+    h.remote.replies.push(evalReply());
+    const ok = await cli(["eval", "--org", "acme", "--bind", "notes=summary.txt"], { harness: h, files });
+    expect(ok.code).toBe(7);
+    expect((ok.json.error as { message: string }).message).toContain("bindings do not match");
+  });
+
+  test("control characters in a server error message are stripped before printing", async () => {
+    const h = setup();
+    h.remote.replies.push(evalReply({ error: { category: "internal", message: "bad\u001b[2J\u0007thing\u0085\u009b\u007f\nend" } }));
+    const run = await cli(["eval", "--org", "acme"], { harness: h });
+    expect(run.code).toBe(9);
+    expect((run.json.error as { message: string }).message).toBe("bad[2Jthingend");
+    expect(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/.test(run.stdout + run.stderr)).toBe(false);
+  });
+
+  test("a token issued for another resource is never sent (exit 3, no request, no refresh)", async () => {
+    const h = setup({ token: { resource: "http://127.0.0.1:1" } });
+    const run = await cli(["eval", "--org", "acme"], { harness: h });
+    expect(run.code).toBe(3);
+    expect(run.stderr).toContain('run "decide auth login --org acme"');
+    expect(h.remote.requests).toHaveLength(0);
+    expect(h.remote.refreshCalls).toBe(0);
+  });
+
+  test("--dry-run accepts deadlines above 90000; live calls still refuse them", async () => {
+    const h = setup({ url: "http://127.0.0.1:9", token: { route_defaults: { default_provider: "jev", default_model: "jev-1.14.0", extract_model: "clairic" } } });
+    const net = noNetwork();
+    const evalRun = await cli(["eval", "--org", "acme", "--dry-run", "--deadline-ms", "120000"], { harness: h, fetch: net.fetch });
+    expect(evalRun.code).toBe(0);
+    const extract = { schema_version: 2, state: "Invoice total: 42 EUR", fields: { total: { type: "number" } } };
+    const extractRun = await cli(["extract", "--org", "acme", "--dry-run", "--deadline-ms", "120000"], {
+      harness: h,
+      fetch: net.fetch,
+      stdin: JSON.stringify(extract),
+    });
+    expect(extractRun.code).toBe(0);
+    const dir = mkdtempSync(join(root, "dry-deadline-"));
+    writeFileSync(join(dir, "a.md"), "alpha");
+    writeFileSync(join(dir, "template.json"), JSON.stringify({ ...request, state: {} }));
+    const filesRun = await cli(
+      ["eval-files", "--org", "acme", "--dry-run", "--deadline-ms", "120000", "--request", join(dir, "template.json"), join(dir, "a.md")],
+      { harness: h, fetch: net.fetch },
+    );
+    expect(filesRun.code).toBe(0);
+    expect(net.calls).toEqual([]);
+    const live = await cli(["extract", "--org", "acme", "--deadline-ms", "90001"], { harness: h, fetch: net.fetch, stdin: JSON.stringify(extract) });
+    expect(live.code).toBe(2);
+    expect(net.calls).toEqual([]);
+  });
+
+  test("extract --dry-run uses the cached extraction model, else only GET /v2/route?provider=clairic", async () => {
+    const extract = { schema_version: 2, state: "Invoice total: 42 EUR", fields: { total: { type: "number" } } };
+    const cached = setup({
+      url: "http://127.0.0.1:9",
+      token: { route_defaults: { default_provider: "clef", default_model: "clef-2", extract_model: "@cf/cloudflare/clairic" } },
+    });
+    const net = noNetwork();
+    const offline = await cli(["extract", "--org", "acme", "--dry-run"], { harness: cached, fetch: net.fetch, stdin: JSON.stringify(extract) });
+    expect(offline.code).toBe(0);
+    expect(offline.json.model).toBe("@cf/cloudflare/clairic");
+    expect(net.calls).toEqual([]);
+    const uncached = setup({ token: { route_defaults: { default_provider: "clef", default_model: "clef-2" } } });
+    const online = await cli(["extract", "--org", "acme", "--dry-run"], { harness: uncached, stdin: JSON.stringify(extract) });
+    expect(online.code).toBe(0);
+    expect(uncached.remote.requests.map((r) => `${r.method} ${r.path} ${JSON.stringify(r.query)}`)).toEqual([
+      'GET /v2/route {"provider":"clairic"}',
+    ]);
   });
 });
 

@@ -2,7 +2,7 @@ import { DecideError } from "../errors.ts";
 import { postJson } from "../http.ts";
 import type { NativeRequest, Question, Usage } from "../types.ts";
 import type { ProviderLimits } from "../validate.ts";
-import { bad, isRecord, parseSystemOneAnswers } from "./parse.ts";
+import { bad, isRecord, parseSystemOneAnswers, parseUpstream } from "./parse.ts";
 import type { Provider, ProviderCallContext, ProviderResult } from "./types.ts";
 
 export const GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/decisions";
@@ -115,7 +115,7 @@ export class GeminiProvider implements Provider {
     });
     if (!isRecord(response.body)) throw bad("Gemini Decisions response must be a JSON object");
     return {
-      answers: parseSystemOneAnswers(response.body.answers),
+      answers: parseUpstream(this.redactErrorBody, () => parseSystemOneAnswers((response.body as Record<string, unknown>).answers)),
       model: typeof response.body.model === "string" ? response.body.model : context.model,
       usage: parseGeminiUsage(response.body.usage),
     };

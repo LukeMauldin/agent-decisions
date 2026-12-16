@@ -25,6 +25,20 @@ function policyMessage(source: string): string {
   throw new Error("expected a policy error");
 }
 
+describe("remote token_file paths", () => {
+  test("must be absolute or ~/-relative", () => {
+    for (const relative of ["tokens/token.json", "./token.json", "~token.json"]) {
+      expect(policyMessage(`${remote}token_file = "${relative}"\n`)).toContain("must be an absolute path or start with ~/");
+    }
+    expect((parseConfig(`${remote}token_file = "/var/tokens/t.json"\n`).remoteOrgs?.hosted as RemoteOrgConfig).tokenFile).toBe(
+      "/var/tokens/t.json",
+    );
+    expect((parseConfig(`${remote}token_file = "~/t.json"\n`).remoteOrgs?.hosted as RemoteOrgConfig).tokenFile).toBe(
+      join(homedir(), "t.json"),
+    );
+  });
+});
+
 describe("remote organizations in config.toml", () => {
   test("parse url, default token file, and paths", () => {
     const config = parseConfig(remote);

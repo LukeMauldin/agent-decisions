@@ -7,9 +7,8 @@ import { answeredEnvelope, unresolvedEnvelope, type Envelope, type EnvelopeConte
 import { DecideError, asDecideError, exitCodeFor } from "./errors.ts";
 import { evaluate } from "./execute.ts";
 import { canonicalJson, logEntryFor, sha256Hex } from "./log.ts";
-import { checkRemoteDeadline, RemoteClient, remoteDryRunRoute, remoteTarget, resolveRemoteOrg } from "./remote.ts";
+import { checkRemoteDeadline, RemoteClient, remoteDryRunRoute, remoteTarget, resolveRemoteOrg, restoreRemoteBindings } from "./remote.ts";
 import type { Route, RouteRequest } from "./route.ts";
-import { restoreBindingFiles } from "./service.ts";
 import { readSetSources, type SetSources } from "./set-file.ts";
 import { escalationsFor, parseSetToml, profileFor, ruleEvaluations, validateSetState, type QuestionSet } from "./sets.ts";
 import type { JsonValue, NativeRequest } from "./types.ts";
@@ -248,7 +247,8 @@ export async function runEvalFiles(argv: readonly string[], deps: CliDeps): Prom
       ...(values.model === undefined ? {} : { model: values.model as string }),
     };
     const remote = await resolveRemoteOrg(deps.loadConfig, values.config as string | undefined, routeReq);
-    if (remote !== null) checkRemoteDeadline(deadlineMs);
+    // The 90 s budget limits live calls only; a dry run sends nothing.
+    if (remote !== null && !dryRun) checkRemoteDeadline(deadlineMs);
 
     let set: QuestionSet | null = null;
     let sources: SetSources | undefined;
@@ -412,7 +412,7 @@ export async function runEvalFiles(argv: readonly string[], deps: CliDeps): Prom
             bindings_meta: bindings.map(({ path, sha256, bytes }) => ({ path, sha256, bytes })),
           });
           const remoteEnvelope = result.envelope;
-          restoreBindingFiles(remoteEnvelope, bindings);
+          restoreRemoteBindings(remoteEnvelope, bindings);
           for (const entry of result.logEntries) {
             try {
               await deps.recorder.log(entry);

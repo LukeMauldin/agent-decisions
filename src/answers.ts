@@ -66,7 +66,8 @@ function normalizeOne(
       if (raw.type !== "choice") throw badResponse(`${where} type mismatch`);
       const options = Object.keys(question.criteria);
       if (!options.includes(raw.choice)) {
-        throw badResponse(`${where}.choice "${raw.choice}" is not an option of the question`);
+        // The provider's value is not repeated: it is untrusted and may echo request text.
+        throw badResponse(`${where}.choice is not an option of the question`);
       }
       const values = checkDistribution(`${where}.probabilities`, raw.probabilities, options, tolerance);
       return {

@@ -10,6 +10,7 @@ import {
   discover,
   type HttpResult,
   oauthRequest,
+  resourceMatches,
 } from "./oauth-discovery.ts";
 import {
   acquireLock,
@@ -233,7 +234,14 @@ class LoopbackReceiver {
   }
 
   handle(request: IncomingMessage, response: ServerResponse): void {
-    const url = new URL(request.url ?? "/", "http://127.0.0.1");
+    let url: URL;
+    try {
+      url = new URL(request.url ?? "/", "http://127.0.0.1");
+    } catch {
+      // A malformed request target must not throw inside the listener.
+      page(response, 400, "Bad request.");
+      return;
+    }
     if (request.method !== "GET" || url.pathname !== "/callback") {
       page(response, 404, "Not found.");
       return;
@@ -245,8 +253,9 @@ class LoopbackReceiver {
     }
     const params = url.searchParams;
     if (params.get("state") !== pending.state) {
-      page(response, 400, "Login failed: state mismatch. Return to the terminal.");
-      pending.reject(new DecideError("invalid_response", "login callback state did not match; the login was rejected"));
+      // Any local process or web page can reach the loopback port: a request
+      // without the expected state is refused and the login keeps waiting.
+      page(response, 400, "This callback does not belong to the login in progress.");
       return;
     }
     const error = params.get("error");
@@ -376,31 +385,54 @@ function authorizationUrl(
   return url.href;
 }
 
-/** Best-effort `GET <url>/v2/route` with the new token. */
+/** One evidence-free `GET <url>/v2/route[?provider=...]`: the provider and model, or a short reason. */
+async function fetchRoute(
+  fetchImpl: typeof fetch,
+  org: RemoteOrg,
+  accessToken: string,
+  provider: string | undefined,
+): Promise<{ provider: string; model: string } | string> {
+  const url = new URL(`${withoutTrailingSlash(org.url)}/v2/route`);
+  if (provider !== undefined) url.searchParams.set("provider", provider);
+  let result: HttpResult;
+  try {
+    result = await oauthRequest(fetchImpl, url.href, { headers: { authorization: `Bearer ${accessToken}` } });
+  } catch (error) {
+    return error instanceof DecideError ? error.category : "request failed";
+  }
+  const body = asRecord(result.json);
+  if (result.status === 200 && body !== undefined) {
+    // Accept the cache shape and the v2 route JSON shape (`provider`, `model`).
+    const routed = body.default_provider ?? body.provider;
+    const model = body.default_model ?? body.model;
+    if (typeof routed === "string" && routed !== "" && typeof model === "string" && model !== "") {
+      return { provider: routed, model };
+    }
+    return "malformed route";
+  }
+  // Only the status: a response body is never printed.
+  return `HTTP ${result.status}`;
+}
+
+/** Best-effort route defaults with the new token: the default route and the clairic extraction route. */
 async function fetchRouteDefaults(
   fetchImpl: typeof fetch,
   org: RemoteOrg,
   accessToken: string,
   stderr: (text: string) => void,
 ): Promise<RouteDefaults | null> {
-  try {
-    const result = await oauthRequest(fetchImpl, `${withoutTrailingSlash(org.url)}/v2/route`, {
-      headers: { authorization: `Bearer ${accessToken}` },
-    });
-    const body = asRecord(result.json);
-    if (result.status === 200 && body !== undefined) {
-      // Accept the cache shape and the v2 route JSON shape (`provider`, `model`).
-      const provider = body.default_provider ?? body.provider;
-      const model = body.default_model ?? body.model;
-      if (typeof provider === "string" && provider !== "" && typeof model === "string" && model !== "") {
-        return { default_provider: provider, default_model: model };
-      }
-    }
-    stderr(`warning: could not cache route defaults for org "${org.name}" (${describeFailure(result)})\n`);
-  } catch (error) {
-    stderr(`warning: could not cache route defaults for org "${org.name}" (${(error as Error).message})\n`);
+  const route = await fetchRoute(fetchImpl, org, accessToken, undefined);
+  if (typeof route === "string") {
+    stderr(`warning: could not cache route defaults for org "${org.name}" (${route})\n`);
+    return null;
   }
-  return null;
+  const extract = route.provider === "clairic" ? route : await fetchRoute(fetchImpl, org, accessToken, "clairic");
+  const extractModel = typeof extract !== "string" && extract.provider === "clairic" ? extract.model : undefined;
+  return {
+    default_provider: route.provider,
+    default_model: route.model,
+    ...(extractModel === undefined ? {} : { extract_model: extractModel }),
+  };
 }
 
 /**
@@ -616,8 +648,10 @@ async function refreshTokens(org: RemoteOrg, token: TokenFile, deps: AuthDeps): 
  * Return a usable access token for `org`, refreshing under `<token_file>.lock`
  * when it expires within 60 s or when the caller reports `rejectedAccessToken`.
  * After a 401, a token a sibling already rotated is used only if it is fresh;
- * otherwise it is refreshed as well. Never opens a browser: a missing token file or a rejected refresh token
- * throws the exit-3 `policy` error from {@link authenticationRequired}.
+ * otherwise it is refreshed as well. Never opens a browser: a missing token
+ * file, a token issued for a different resource than `org.url` (the url
+ * changed since login), or a rejected refresh token throws the exit-3 `policy`
+ * error from {@link authenticationRequired}.
  */
 export async function getAccessToken(
   org: RemoteOrg,
@@ -629,15 +663,19 @@ export async function getAccessToken(
   const needsRefresh = (token: TokenFile): boolean =>
     !isFresh(token, nowSeconds(deps)) || (rejected !== undefined && token.access_token === rejected);
 
-  const current = await readTokenFile(org.tokenFile);
-  if (current === undefined) throw authenticationRequired(org.name);
+  // A token is only ever sent to, or refreshed for, the resource it was issued for.
+  const usable = (token: TokenFile | undefined): TokenFile => {
+    if (token === undefined || !resourceMatches(token.resource, org.url)) throw authenticationRequired(org.name);
+    return token;
+  };
+
+  const current = usable(await readTokenFile(org.tokenFile));
   if (!needsRefresh(current)) return current.access_token;
 
   const lock = await acquireLock(`${org.tokenFile}.lock`, deps.lock);
   try {
     // Another process may have refreshed while we waited for the lock.
-    const reread = await readTokenFile(org.tokenFile);
-    if (reread === undefined) throw authenticationRequired(org.name);
+    const reread = usable(await readTokenFile(org.tokenFile));
     if (!needsRefresh(reread)) return reread.access_token;
     const refreshed = await refreshTokens(org, reread, deps);
     await writeTokenFile(org.tokenFile, refreshed);

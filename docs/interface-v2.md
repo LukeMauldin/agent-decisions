@@ -249,27 +249,40 @@ decide auth logout --org ORG    # revoke the refresh token when supported, then 
 authorization server from `<url>/.well-known/oauth-protected-resource`, stores
 the token in `token_file` (default `~/.config/agent-decisions/tokens/<org>/token.json`,
 directory 0700, file 0600), and caches the service's default provider and model
-from `GET <url>/v2/route` for offline dry runs. Other commands never open a
-browser: they refresh an access token that expires within 60 s under
+from `GET <url>/v2/route`, plus the extraction model from
+`GET <url>/v2/route?provider=clairic` (`route_defaults.extract_model`), for
+offline dry runs. The loopback callback answers 400 to any request without the
+expected `state` and keeps waiting for the real callback. Other commands never
+open a browser: they refresh an access token that expires within 60 s under
 `<token_file>.lock`, and on HTTP 401 they refresh once per command and retry
-once. A missing token file or a rejected refresh exits 3 with
+once. A token is sent to, or refreshed for, only the resource it was issued
+for: if the stored `resource` does not equal the organization `url` (ignoring a
+trailing slash), the command exits 3 without a request. A missing token file, a
+token for another resource, or a rejected refresh exits 3 with
 `authentication required for org "<org>": run "decide auth login --org <org>" in an interactive terminal`.
+`token_file` must be an absolute path or start with `~/`.
+
+The refresh lock is created complete (a private temporary file hard-linked into
+place, so it never exists empty). Breaking a stale lock and releasing one both
+run under a short-lived breaker lock `<token_file>.lock.break`, and remove only
+the exact lock content judged stale or owned; a breaker older than 2 s belonged
+to a process that died and is removed.
 
 ### Command mapping
 
 | Command | Remote behaviour |
 |---|---|
-| `eval --dry-run`, `eval-files --dry-run`, `extract --dry-run` | Offline. The route comes from `--provider`/`--model`, else the cached defaults, else the evidence-free `GET /v2/route`. Validation uses the provider's documented limits (`decide capabilities`). No evidence is sent. |
+| `eval --dry-run`, `eval-files --dry-run`, `extract --dry-run` | Offline. The route comes from `--provider`/`--model`, else the cached defaults (`extract_model` for `extract`), else the evidence-free `GET /v2/route` (`?provider=clairic` for `extract`). Validation uses the provider's documented limits (`decide capabilities`). No evidence is sent. |
 | `route` | `GET <url>/v2/route?provider=&model=`; prints the service's v2 route JSON. |
-| `eval` | `POST <url>/v2/eval`. Appends every returned log entry (primary and shadows) to the local `decisions.jsonl`, restores each binding's local `file` path, and prints only the envelope. |
+| `eval` | `POST <url>/v2/eval`. Appends every returned log entry (primary and shadows) to the local `decisions.jsonl`, restores each binding's local `file` path, and prints only the envelope. The envelope and every log entry carry the configured organization name, whatever `org` the service reports; a log `ts` must be an ISO-8601 date-time (else `invalid_response`), and one more than 5 minutes ahead of the local clock is replaced by the local time. Log pruning always uses the local clock. |
 | `eval-files` | One `POST /v2/eval` per file, at most `--concurrency` (1–16) in flight; per-file log entries are appended locally; exit 5 when any file is unresolved. |
 | `extract` | `POST <url>/v2/extract`; prints the extraction envelope. |
 | `feedback` | Finds the decision's organization in the local log; for a remote organization, `POST <url>/v2/feedback` first, then the local append. |
 
 Remote-only refusals (exit 2, before any network call): `--capture` on `eval`;
-`--deadline-ms` above 90000 (the service's evaluation budget) on `eval`,
-`eval-files`, and `extract`, including dry runs; more than 16 top-level
-`type: "text"` fields on `extract`.
+`--deadline-ms` above 90000 (the service's evaluation budget) on live `eval`,
+`eval-files`, and `extract` calls (a dry run sends nothing and keeps the local
+limit); more than 16 top-level `type: "text"` fields on `extract`.
 
 ### Wire contract
 
@@ -302,8 +315,13 @@ response body in its messages (a body could echo request text):
 | 413, 429 | `capacity` (4) |
 | 5xx, connection failure | `unavailable` (5); `outcome_unknown` when the request may have been sent |
 | 408, or no answer within the timeout | `deadline` (6) |
-| 404, non-JSON or malformed 2xx body, binding metadata that does not match | `invalid_response` (7) |
+| 404, non-JSON or malformed 2xx body, binding metadata of a successful envelope that does not match | `invalid_response` (7) |
 | other 4xx | the body's `error.category` when valid, else `invalid_input` (2) for 400/422 and `invalid_response` (7) otherwise |
+
+An error envelope whose `bindings` do not match the sent metadata (for example
+`[]`, because the service failed before reading them) keeps its own bindings and
+reports its own category. Control characters (C0, DEL, C1) are removed from a
+server `error.message` before it is printed or logged.
 
 A transport or HTTP failure produces a local unresolved envelope (with the
 organization name, local bindings, set, and request digest) and a local log

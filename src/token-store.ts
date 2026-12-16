@@ -7,6 +7,8 @@ import { DecideError } from "./errors.ts";
 export type RouteDefaults = {
   readonly default_provider: string;
   readonly default_model: string;
+  /** Model of the service's clairic extraction route (`GET /v2/route?provider=clairic`), when known. */
+  readonly extract_model?: string;
 };
 
 /**
@@ -49,7 +51,11 @@ function parseRouteDefaults(value: unknown): RouteDefaults | null {
   if (typeof value !== "object" || value === null) return null;
   const record = value as Record<string, unknown>;
   return isString(record.default_provider) && isString(record.default_model)
-    ? { default_provider: record.default_provider, default_model: record.default_model }
+    ? {
+        default_provider: record.default_provider,
+        default_model: record.default_model,
+        ...(isString(record.extract_model) ? { extract_model: record.extract_model } : {}),
+      }
     : null;
 }
 
@@ -154,6 +160,11 @@ export type LockOptions = {
   /** Jittered polling interval bounds. Defaults 50 and 150. */
   readonly pollMinMs?: number;
   readonly pollMaxMs?: number;
+  /**
+   * Break a `<lock>.break` breaker lock older than this. A breaker is held only
+   * for a read and an unlink, so an old one means its holder died. Default 2_000.
+   */
+  readonly breakerMaxAgeMs?: number;
   /** Wall clock in epoch ms; lock ages are compared across processes. */
   readonly now?: () => number;
   /** Liveness probe; defaults to `process.kill(pid, 0)`. */
@@ -166,6 +177,7 @@ export const LOCK_DEFAULTS = {
   waitDeadlineMs: 15_000,
   pollMinMs: 50,
   pollMaxMs: 150,
+  breakerMaxAgeMs: 2_000,
 } as const;
 
 /** Lock payload. `nonce` is an extension that lets the holder recognise its own lock. */
@@ -215,73 +227,150 @@ async function inspectLock(path: string): Promise<{ text: string; payload?: Lock
   }
 }
 
-/**
- * Remove a stale lock only if it still holds the content we judged stale.
- * The lock is renamed aside first (atomic), then compared; a lock that another
- * waiter re-created in the meantime is linked back into place.
- */
-async function breakLock(path: string, staleText: string): Promise<void> {
-  const aside = `${path}.stale.${process.pid}.${randomBytes(6).toString("hex")}`;
+async function unlinkIfExists(path: string): Promise<void> {
   try {
-    await rename(path, aside);
+    await unlink(path);
   } catch (error) {
-    if (errorCode(error) === "ENOENT") return;
+    if (errorCode(error) !== "ENOENT") throw error;
+  }
+}
+
+async function readIfExists(path: string): Promise<string | undefined> {
+  try {
+    return await readFile(path, "utf8");
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return undefined;
     throw error;
   }
+}
+
+function lockText(now: () => number): string {
+  const payload: LockPayload = { pid: process.pid, created_at_ms: now(), nonce: randomBytes(8).toString("hex") };
+  return JSON.stringify(payload);
+}
+
+/**
+ * Create `path` holding exactly `text`, or return false when it already
+ * exists. The content goes to a private temporary file first and is then
+ * hard-linked into place, so the lock never exists without its payload.
+ */
+async function createExclusive(path: string, text: string): Promise<boolean> {
+  const temp = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
   try {
-    const moved = await readFile(aside, "utf8");
-    if (moved !== staleText) {
-      // We moved a fresh lock: restore it unless a third process already locked.
-      await link(aside, path).catch(() => undefined);
+    const handle = await open(temp, "wx", 0o600);
+    try {
+      await handle.writeFile(text, "utf8");
+    } finally {
+      await handle.close();
+    }
+    try {
+      await link(temp, path);
+      return true;
+    } catch (error) {
+      if (errorCode(error) === "EEXIST") return false;
+      throw error;
     }
   } finally {
-    await unlink(aside).catch(() => undefined);
+    await unlink(temp).catch(() => undefined);
+  }
+}
+
+type ResolvedLockOptions = {
+  readonly now: () => number;
+  readonly isPidAlive: (pid: number) => boolean;
+  readonly deadHolderAgeMs: number;
+  readonly maxAgeMs: number;
+  readonly waitDeadlineMs: number;
+  readonly pollMinMs: number;
+  readonly pollMaxMs: number;
+  readonly breakerMaxAgeMs: number;
+};
+
+function resolveLockOptions(options: LockOptions): ResolvedLockOptions {
+  const pollMinMs = options.pollMinMs ?? LOCK_DEFAULTS.pollMinMs;
+  return {
+    now: options.now ?? Date.now,
+    isPidAlive: options.isPidAlive ?? defaultIsPidAlive,
+    deadHolderAgeMs: options.deadHolderAgeMs ?? LOCK_DEFAULTS.deadHolderAgeMs,
+    maxAgeMs: options.maxAgeMs ?? LOCK_DEFAULTS.maxAgeMs,
+    waitDeadlineMs: options.waitDeadlineMs ?? LOCK_DEFAULTS.waitDeadlineMs,
+    pollMinMs,
+    pollMaxMs: Math.max(options.pollMaxMs ?? LOCK_DEFAULTS.pollMaxMs, pollMinMs),
+    breakerMaxAgeMs: options.breakerMaxAgeMs ?? LOCK_DEFAULTS.breakerMaxAgeMs,
+  };
+}
+
+/**
+ * Run `critical` while holding the breaker lock `<lockPath>.break`, which
+ * serializes every removal of `<lockPath>` (stale-lock breaking and release).
+ * The breaker is held only for a read and an unlink; one older than
+ * `breakerMaxAgeMs` belonged to a process that died inside that window and is
+ * removed by compare-then-unlink. Returns false, without running `critical`,
+ * when the breaker could not be taken within twice that age.
+ */
+async function withBreaker(lockPath: string, options: ResolvedLockOptions, critical: () => Promise<void>): Promise<boolean> {
+  const breaker = `${lockPath}.break`;
+  const { now, breakerMaxAgeMs } = options;
+  const giveUpAt = now() + 2 * breakerMaxAgeMs;
+  for (;;) {
+    const text = lockText(now);
+    if (await createExclusive(breaker, text)) {
+      try {
+        await critical();
+      } finally {
+        if ((await readIfExists(breaker)) === text) await unlink(breaker).catch(() => undefined);
+      }
+      return true;
+    }
+    const existing = await inspectLock(breaker);
+    if (existing === undefined) continue;
+    const createdAt = existing.payload?.created_at_ms ?? existing.mtimeMs;
+    if (now() - createdAt > breakerMaxAgeMs) {
+      if ((await readIfExists(breaker)) === existing.text) await unlink(breaker).catch(() => undefined);
+      continue;
+    }
+    if (now() >= giveUpAt) return false;
+    await sleep(2 + Math.random() * 8);
   }
 }
 
 /**
- * Acquire `<lockPath>` exclusively (`O_CREAT | O_EXCL`, mode 0600, payload
- * `{ pid, created_at_ms }`). Stale locks are broken when the holder pid is dead
- * and the lock is older than `deadHolderAgeMs`, or unconditionally when older
- * than `maxAgeMs`. Waits with jittered polling until `waitDeadlineMs`.
+ * Acquire `<lockPath>` exclusively (mode 0600, payload `{ pid, created_at_ms,
+ * nonce }`, created complete via a hard link, so `O_EXCL` semantics hold
+ * without an empty-file window). Stale locks are broken when the holder pid is
+ * dead and the lock is older than `deadHolderAgeMs`, or unconditionally when
+ * older than `maxAgeMs`; breaking happens under the `<lockPath>.break` breaker
+ * lock and only removes the exact lock judged stale. Waits with jittered
+ * polling until `waitDeadlineMs`.
  */
 export async function acquireLock(lockPath: string, options: LockOptions = {}): Promise<HeldLock> {
-  const now = options.now ?? Date.now;
-  const isPidAlive = options.isPidAlive ?? defaultIsPidAlive;
-  const deadHolderAgeMs = options.deadHolderAgeMs ?? LOCK_DEFAULTS.deadHolderAgeMs;
-  const maxAgeMs = options.maxAgeMs ?? LOCK_DEFAULTS.maxAgeMs;
-  const waitDeadlineMs = options.waitDeadlineMs ?? LOCK_DEFAULTS.waitDeadlineMs;
-  const pollMinMs = options.pollMinMs ?? LOCK_DEFAULTS.pollMinMs;
-  const pollMaxMs = Math.max(options.pollMaxMs ?? LOCK_DEFAULTS.pollMaxMs, pollMinMs);
+  const resolved = resolveLockOptions(options);
+  const { now, isPidAlive, deadHolderAgeMs, maxAgeMs, waitDeadlineMs, pollMinMs, pollMaxMs } = resolved;
   const deadline = now() + waitDeadlineMs;
   await mkdir(dirname(lockPath), { recursive: true, mode: 0o700 });
 
   for (;;) {
-    const payload: LockPayload = { pid: process.pid, created_at_ms: now(), nonce: randomBytes(8).toString("hex") };
-    const text = JSON.stringify(payload);
+    const text = lockText(now);
     try {
-      const handle = await open(lockPath, "wx", 0o600);
-      try {
-        await handle.writeFile(text, "utf8");
-      } finally {
-        await handle.close();
+      if (await createExclusive(lockPath, text)) {
+        return { path: lockPath, release: () => releaseLock(lockPath, text, resolved) };
       }
-      return { path: lockPath, release: () => releaseLock(lockPath, text) };
     } catch (error) {
-      if (errorCode(error) !== "EEXIST") {
-        throw new DecideError("internal", `could not create lock ${lockPath}`, { cause: error });
-      }
+      throw new DecideError("internal", `could not create lock ${lockPath}`, { cause: error });
     }
 
     const existing = await inspectLock(lockPath);
-    if (existing === undefined) continue; // Released between our open and read.
-    // A lock without a readable payload (holder died mid-write) ages by mtime and counts as dead.
+    if (existing === undefined) continue; // Released between our attempt and the read.
+    // A lock without a readable payload (written by an older version) ages by mtime and counts as dead.
     const createdAt = existing.payload?.created_at_ms ?? existing.mtimeMs;
     const age = now() - createdAt;
     const alive = existing.payload !== undefined && isPidAlive(existing.payload.pid);
     if (age > maxAgeMs || (!alive && age > deadHolderAgeMs)) {
-      await breakLock(lockPath, existing.text);
-      continue;
+      const broke = await withBreaker(lockPath, resolved, async () => {
+        // Remove the lock only if it is still the one judged stale.
+        if ((await readIfExists(lockPath)) === existing.text) await unlinkIfExists(lockPath);
+      });
+      if (broke) continue;
     }
     if (now() >= deadline) {
       throw new DecideError(
@@ -293,12 +382,14 @@ export async function acquireLock(lockPath: string, options: LockOptions = {}): 
   }
 }
 
-/** Unlink the lock if it is still ours (another waiter may have broken it). */
-async function releaseLock(lockPath: string, ownText: string): Promise<void> {
-  try {
-    const current = await readFile(lockPath, "utf8");
-    if (current === ownText) await unlink(lockPath);
-  } catch (error) {
-    if (errorCode(error) !== "ENOENT") throw error;
-  }
+/**
+ * Unlink the lock if it is still ours (another waiter may have broken it as
+ * stale). The compare and the unlink run under the breaker lock, so a lock
+ * another process created after a break is never removed. If the breaker
+ * cannot be taken the lock is left to age out.
+ */
+async function releaseLock(lockPath: string, ownText: string, options: ResolvedLockOptions): Promise<void> {
+  await withBreaker(lockPath, options, async () => {
+    if ((await readIfExists(lockPath)) === ownText) await unlinkIfExists(lockPath);
+  });
 }

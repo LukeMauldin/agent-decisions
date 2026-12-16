@@ -126,6 +126,23 @@ function withoutTrailingSlash(value: string): string {
 }
 
 /**
+ * The canonical resource identifier for an organization url, as discovery
+ * compares it: the parsed URL without a trailing slash.
+ */
+export function canonicalResource(orgUrl: string): string {
+  return withoutTrailingSlash(new URL(orgUrl).href);
+}
+
+/** True when a stored or advertised `resource` names the resource at `orgUrl`. */
+export function resourceMatches(resource: string, orgUrl: string): boolean {
+  try {
+    return withoutTrailingSlash(resource) === canonicalResource(orgUrl);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Insert a well-known suffix between the host and the path (RFC 8414 §3.1,
  * RFC 9728 §3.1). For a URL with no path this is `<origin>/.well-known/<suffix>`.
  */
@@ -160,10 +177,10 @@ export async function discover(org: { readonly url: string }, fetchImpl: typeof 
   const prm = metadataBody(await oauthRequest(fetchImpl, prmUrl), prmUrl, "protected resource metadata");
   const resource = endpoint(prm.resource, "protected resource metadata `resource`");
   // RFC 9728 §3.3: the resource must be the identifier the metadata was fetched for.
-  if (withoutTrailingSlash(resource) !== withoutTrailingSlash(orgUrl.href)) {
+  if (!resourceMatches(resource, org.url)) {
     throw new DecideError(
       "invalid_response",
-      `protected resource metadata names resource ${resource}, expected ${withoutTrailingSlash(orgUrl.href)}`,
+      `protected resource metadata names resource ${resource}, expected ${canonicalResource(org.url)}`,
     );
   }
   const servers = prm.authorization_servers;

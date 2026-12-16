@@ -20,6 +20,7 @@ import {
   remoteDryRunRoute,
   remoteTarget,
   resolveRemoteOrg,
+  restoreRemoteBindings,
   type RemoteDeps,
   type ResolvedRemote,
   type RemoteFeedbackBody,
@@ -359,7 +360,8 @@ async function runEval(argv: readonly string[], deps: CliDeps): Promise<EvalRun>
       if (options.capture) {
         throw new DecideError("invalid_input", "--capture is not available for a remote organization; the service stores no request text");
       }
-      checkRemoteDeadline(options.deadlineMs);
+      // The 90 s budget limits live calls only; a dry run sends nothing.
+      if (!options.dryRun) checkRemoteDeadline(options.deadlineMs);
     }
     const raw = parseRequestText(decodeRequest(await readRequestBytes(options.request, deps)));
     const binds = options.binds.map(parseBind);
@@ -474,7 +476,7 @@ async function runRemoteEval(
     });
     const { envelope } = result;
     // Only bindings change: each local record gets its file path back, in place.
-    const restored: Record<string, unknown> = restoreBindingFiles(envelope, records);
+    const restored: Record<string, unknown> = restoreRemoteBindings(envelope, records);
     const warnings = await appendLogEntries(result.logEntries, deps);
     const output = warnings.length === 0 ? restored : { ...restored, warnings: [...envelope.warnings, ...warnings] };
     return { output, error: envelope.error, code: envelope.error === null ? 0 : exitCodeFor(envelope.error.category) };
@@ -720,7 +722,8 @@ async function runExtract(argv: readonly string[], deps: CliDeps): Promise<numbe
       }
     }
     remote = await remoteOrgFor(routingFrom(values), deps);
-    if (remote !== null) checkRemoteDeadline(deadlineMs);
+    // The 90 s budget limits live calls only; a dry run sends nothing.
+    if (remote !== null && values["dry-run"] !== true) checkRemoteDeadline(deadlineMs);
     const raw = parseRequestText(decodeRequest(await readRequestBytes(values.request as string | undefined, deps)));
     body = raw;
     if (values["state-file"] !== undefined) {

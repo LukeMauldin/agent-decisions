@@ -1,7 +1,7 @@
 import { postJson } from "../http.ts";
 import type { NativeRequest } from "../types.ts";
 import type { ProviderLimits } from "../validate.ts";
-import { bad, isRecord, parseSystemOneAnswers, parseUsage } from "./parse.ts";
+import { bad, isRecord, parseSystemOneAnswers, parseUpstream, parseUsage } from "./parse.ts";
 import type { Provider, ProviderCallContext, ProviderResult } from "./types.ts";
 
 export const JEV_URL = "https://api.typesafe.ai/v1/systemone";
@@ -49,7 +49,7 @@ export class JevProvider implements Provider {
     if (!isRecord(response.body)) throw bad("Jev response must be a JSON object");
     const model = typeof response.body.model === "string" ? response.body.model : context.model;
     return {
-      answers: parseSystemOneAnswers(response.body.answers),
+      answers: parseUpstream(this.redactErrorBody, () => parseSystemOneAnswers((response.body as Record<string, unknown>).answers)),
       model,
       usage: parseUsage(response.body.usage),
     };

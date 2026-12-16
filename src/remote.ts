@@ -16,7 +16,8 @@ import { DecideError, EXIT_CODES, type ErrorCategory } from "./errors.ts";
 import { requestNotSent } from "./http.ts";
 import type { LogEntry } from "./log.ts";
 import { resolveOrg, type Route, type RouteRequest } from "./route.ts";
-import type { ExtractEnvelope } from "./service.ts";
+import { restoreBindingFiles, type ExtractEnvelope } from "./service.ts";
+import { resourceMatches } from "./oauth-discovery.ts";
 import { readTokenFile } from "./token-store.ts";
 import type { ProviderLimits } from "./validate.ts";
 
@@ -30,6 +31,25 @@ export const REMOTE_METADATA_TIMEOUT_MS = 10_000;
 export const REMOTE_MAX_TEXT_FIELDS = 16;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_RETRY_AFTER_MS = 60_000;
+/** A server log timestamp further ahead of the local clock than this is replaced by the local time. */
+export const REMOTE_MAX_CLOCK_SKEW_MS = 5 * 60_000;
+/** RFC 3339 / ISO-8601 date-time with a zone, as `Date.prototype.toISOString` writes it. */
+const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
+/** C0 controls, DEL, and C1 controls. */
+const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/g;
+
+/** Remove control characters from server-provided text before it is printed or logged. */
+export function stripControlCharacters(text: string): string {
+  return text.replace(CONTROL_CHARACTERS, "");
+}
+
+/** How a response is tied to the local configuration: the configured org name and the local clock. */
+export type RemoteResponseContext = {
+  /** The configured remote organization name; replaces any org the server reports. */
+  readonly org?: string;
+  /** Local wall clock in epoch ms. Default Date.now(). */
+  readonly now?: number;
+};
 
 export type RemoteDeps = {
   /** fetch for calls to the decisions service (and token refresh, unless `auth.fetch` is set). */
@@ -194,13 +214,13 @@ export class RemoteClient {
   }
 
   async eval(body: RemoteEvalBody): Promise<RemoteEvalResult> {
-    return parseEvalResponse(await this.call("POST", "/v2/eval", { body, timeoutMs: this.timeoutFor(body.deadline_ms) }));
+    const json = await this.call("POST", "/v2/eval", { body, timeoutMs: this.timeoutFor(body.deadline_ms) });
+    return parseEvalResponse(json, { org: this.org.name, now: Date.now() });
   }
 
   async extract(body: RemoteExtractBody): Promise<ExtractEnvelope> {
-    return parseExtractResponse(
-      await this.call("POST", "/v2/extract", { body, timeoutMs: this.timeoutFor(body.deadline_ms) }),
-    );
+    const json = await this.call("POST", "/v2/extract", { body, timeoutMs: this.timeoutFor(body.deadline_ms) });
+    return parseExtractResponse(json, { org: this.org.name });
   }
 
   async feedback(body: RemoteFeedbackBody): Promise<void> {
@@ -403,18 +423,29 @@ function parseBindingList(value: unknown, what: string): BindingMeta[] {
   });
 }
 
+/** Validate an envelope `error` and return it with control characters stripped from its message. */
 function parseErrorField(value: unknown, what: string): { category: ErrorCategory; message: string } | null {
   if (value === null) return null;
   if (!isRecord(value) || !isCategory(value.category) || typeof value.message !== "string") throw malformed(what);
-  return value as { category: ErrorCategory; message: string };
+  return { ...value, category: value.category, message: stripControlCharacters(value.message) };
 }
 
-function parseLogEntry(value: unknown, decisionId: string): LogEntry {
+/**
+ * A server timestamp for the local log: it must be an ISO-8601 date-time; one
+ * more than REMOTE_MAX_CLOCK_SKEW_MS ahead of the local clock becomes the local time.
+ */
+function parseLogTimestamp(value: unknown, now: number): string {
+  if (typeof value !== "string" || !ISO_TIMESTAMP.test(value)) throw malformed("log entry");
+  const at = Date.parse(value);
+  if (!Number.isFinite(at)) throw malformed("log entry");
+  return at - now > REMOTE_MAX_CLOCK_SKEW_MS ? new Date(now).toISOString() : value;
+}
+
+function parseLogEntry(value: unknown, decisionId: string, context: RemoteResponseContext): LogEntry {
   const what = "log entry";
   if (!isRecord(value)) throw malformed(what);
   const v = value;
   const ok =
-    typeof v.ts === "string" &&
     v.decision_id === decisionId &&
     (v.role === "primary" || v.role === "shadow") &&
     isNullableString(v.org) &&
@@ -429,12 +460,14 @@ function parseLogEntry(value: unknown, decisionId: string): LogEntry {
     typeof v.outcome_unknown === "boolean" &&
     isNullableString(v.request_sha256);
   if (!ok) throw malformed(what);
-  // Copy only the LogEntry fields, so the local log keeps its format.
+  // Copy only the LogEntry fields, so the local log keeps its format. The org
+  // is the configured one: a server-chosen name must never pick the local
+  // state directory.
   return {
-    ts: v.ts,
+    ts: parseLogTimestamp(v.ts, context.now ?? Date.now()),
     decision_id: decisionId,
     role: v.role,
-    org: v.org,
+    org: context.org ?? v.org,
     set: v.set,
     provider: v.provider,
     model: v.model,
@@ -449,8 +482,11 @@ function parseLogEntry(value: unknown, decisionId: string): LogEntry {
   } as LogEntry;
 }
 
-/** Validate `{ envelope, log_entries }` from `POST /v2/eval`. */
-export function parseEvalResponse(json: unknown): RemoteEvalResult {
+/**
+ * Validate `{ envelope, log_entries }` from `POST /v2/eval`. With `context.org`,
+ * the envelope and every log entry carry the configured organization name.
+ */
+export function parseEvalResponse(json: unknown, context: RemoteResponseContext = {}): RemoteEvalResult {
   const what = "evaluation response";
   if (!isRecord(json) || !isRecord(json.envelope) || !Array.isArray(json.log_entries)) throw malformed(what);
   const envelope = json.envelope;
@@ -468,15 +504,20 @@ export function parseEvalResponse(json: unknown): RemoteEvalResult {
     throw malformed(what);
   }
   parseBindingList(envelope.bindings, what);
-  parseErrorField(envelope.error, what);
+  const error = parseErrorField(envelope.error, what);
   const decisionId = envelope.decision_id;
-  const logEntries = json.log_entries.map((entry) => parseLogEntry(entry, decisionId));
+  const logEntries = json.log_entries.map((entry) => parseLogEntry(entry, decisionId, context));
   if (logEntries.filter((entry) => entry.role === "primary").length !== 1) throw malformed(what);
-  return { envelope: envelope as RemoteEnvelope, logEntries };
+  const checked = {
+    ...envelope,
+    ...(context.org === undefined ? {} : { org: context.org }),
+    error,
+  } as unknown as RemoteEnvelope;
+  return { envelope: checked, logEntries };
 }
 
-/** Validate `{ envelope }` from `POST /v2/extract`. */
-export function parseExtractResponse(json: unknown): ExtractEnvelope {
+/** Validate `{ envelope }` from `POST /v2/extract`. With `context.org`, the envelope carries the configured organization name. */
+export function parseExtractResponse(json: unknown, context: RemoteResponseContext = {}): ExtractEnvelope {
   const what = "extraction response";
   if (!isRecord(json) || !isRecord(json.envelope)) throw malformed(what);
   const envelope = json.envelope;
@@ -490,8 +531,37 @@ export function parseExtractResponse(json: unknown): ExtractEnvelope {
   ) {
     throw malformed(what);
   }
-  parseErrorField(envelope.error, what);
-  return envelope as unknown as ExtractEnvelope;
+  const error = parseErrorField(envelope.error, what);
+  return {
+    ...envelope,
+    ...(context.org === undefined || !Object.hasOwn(envelope, "org") ? {} : { org: context.org }),
+    error,
+  } as unknown as ExtractEnvelope;
+}
+
+/**
+ * Put the local binding records (with their file paths) back onto a remote
+ * envelope. A successful envelope must echo exactly the bindings that were
+ * sent; an error envelope that does not (for example `bindings: []` because
+ * the service failed before reading them) keeps its own bindings, so its real
+ * error category is reported instead of a binding mismatch.
+ */
+export function restoreRemoteBindings<T extends { readonly bindings: readonly BindingMeta[]; readonly error: unknown }, R extends BindingMeta>(
+  envelope: T,
+  records: readonly R[],
+): Omit<T, "bindings"> & { readonly bindings: readonly (R | BindingMeta)[] } {
+  if (envelope.error !== null && !bindingsMatch(envelope.bindings, records)) return envelope;
+  return restoreBindingFiles(envelope, records);
+}
+
+function bindingsMatch(metas: readonly BindingMeta[], records: readonly BindingMeta[]): boolean {
+  return (
+    metas.length === records.length &&
+    metas.every((meta, i) => {
+      const record = records[i] as BindingMeta;
+      return meta.path === record.path && meta.sha256 === record.sha256 && meta.bytes === record.bytes;
+    })
+  );
 }
 
 // ---------- dry-run routing ----------
@@ -508,11 +578,17 @@ export async function remoteTarget(
 ): Promise<{ provider: string; model: string }> {
   const { provider, model } = requested;
   if (provider !== undefined && model !== undefined) return { provider, model };
+  const token = await readTokenFile(client.org.tokenFile);
+  // Defaults cached for another resource (the url changed since login) are ignored.
+  const cached = token !== undefined && resourceMatches(token.resource, client.org.url) ? token.route_defaults : null;
   if (kind === "eval") {
-    const cached = (await readTokenFile(client.org.tokenFile))?.route_defaults ?? null;
     if (cached !== null && (provider === undefined || provider === cached.default_provider)) {
       return { provider: provider ?? cached.default_provider, model: model ?? cached.default_model };
     }
+  } else if (cached !== null) {
+    // Extraction always targets clairic: its cached model, or the general default when that is clairic.
+    const extractModel = cached.extract_model ?? (cached.default_provider === "clairic" ? cached.default_model : undefined);
+    if (extractModel !== undefined) return { provider: "clairic", model: extractModel };
   }
   const route = await client.route({
     ...(provider === undefined ? (kind === "extract" ? { provider: "clairic" } : {}) : { provider }),

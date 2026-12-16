@@ -48,7 +48,7 @@ Supported environment variables:
 - `DECIDE_STATE_DIR` — override the decision log and feedback directory (defaults to `~/.local/state/agent-decisions`).
 - `DECIDE_API_KEY_<ORG>_<PROVIDER>` — optional per-org/provider API key override (takes precedence over `key_file`; hyphens in `<ORG>` become underscores).
 
-An organization may instead set `mode = "remote"` with a `url` (https, or http on `127.0.0.1`/`localhost` for local tests), an optional `token_file` (default `~/.config/agent-decisions/tokens/<org>/token.json`), and `paths`. A remote organization must not also configure providers; local and remote organizations can share one config file. `--capture` cannot be combined with `--dry-run` (exit 2).
+An organization may instead set `mode = "remote"` with a `url` (https, or http on `127.0.0.1`/`localhost` for local tests), an optional `token_file` (absolute or `~/`-relative; default `~/.config/agent-decisions/tokens/<org>/token.json`), and `paths`. A remote organization must not also configure providers; local and remote organizations can share one config file. `--capture` cannot be combined with `--dry-run` (exit 2).
 
 ## Remote Organizations
 
@@ -60,7 +60,7 @@ decide auth status --org hosted    # token metadata as JSON (never token values)
 decide auth logout --org hosted
 ```
 
-`eval`, `eval-files`, `extract`, `route`, and `feedback` keep their flags and stdout contract. Files, `--bind`, `--set-file`, and `--state-file` are read and validated locally; only the resolved packet is sent, and binding metadata never includes local file paths. Returned primary and shadow log entries are appended to the local decision log, so `feedback` and `scripts/retune.ts` work unchanged. `--dry-run` sends no evidence: it uses `--provider`/`--model` or the route cached at login, and calls the evidence-free `GET /v2/route` only when neither is available. Remote calls refuse `--capture` and `--deadline-ms` above 90000 (exit 2), and `extract` accepts at most 16 `type: "text"` fields. See [Remote organizations](docs/interface-v2.md#remote-organizations) for the wire contract and HTTP error mapping.
+`eval`, `eval-files`, `extract`, `route`, and `feedback` keep their flags and stdout contract. Files, `--bind`, `--set-file`, and `--state-file` are read and validated locally; only the resolved packet is sent, and binding metadata never includes local file paths. Returned primary and shadow log entries are appended to the local decision log, so `feedback` and `scripts/retune.ts` work unchanged. `--dry-run` sends no evidence: it uses `--provider`/`--model` or the route cached at login, and calls the evidence-free `GET /v2/route` only when neither is available. Remote calls refuse `--capture`, and live calls refuse `--deadline-ms` above 90000 (exit 2), and `extract` accepts at most 16 `type: "text"` fields. See [Remote organizations](docs/interface-v2.md#remote-organizations) for the wire contract and HTTP error mapping.
 
 ## Library: `agent-decisions/core`
 

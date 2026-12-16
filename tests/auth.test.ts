@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { connect } from "node:net";
 import { join } from "node:path";
 import {
   type AuthDeps,
@@ -34,6 +35,21 @@ const quiet: AuthDeps = { stderr: () => undefined };
 const followingBrowser = async (url: string): Promise<void> => {
   await fetch(url);
 };
+
+/** Send raw bytes to 127.0.0.1:<port> and return the status line of the answer. */
+function rawRequest(port: number, bytes: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const socket = connect(port, "127.0.0.1", () => socket.write(bytes));
+    let data = "";
+    socket.setTimeout(2_000, () => socket.destroy(new Error("no answer")));
+    socket.on("data", (chunk) => {
+      data += chunk;
+      if (data.includes("\r\n")) socket.end();
+    });
+    socket.on("close", () => resolve(data.split("\r\n")[0] ?? ""));
+    socket.on("error", reject);
+  });
+}
 
 function nowSec(): number {
   return Math.floor(Date.now() / 1000);
@@ -138,7 +154,7 @@ describe("login", () => {
       clientId: STATIC_CLIENT_ID,
       dynamicallyRegistered: false,
       hasRefreshToken: true,
-      routeDefaults: { default_provider: "clef", default_model: "clef-2" },
+      routeDefaults: { default_provider: "clef", default_model: "clef-2", extract_model: "@cf/cloudflare/clairic" },
     });
     expect(opened).toHaveLength(1);
     expect(messages.join("")).toContain(opened[0] ?? "missing");
@@ -155,7 +171,7 @@ describe("login", () => {
     const exchange = fake.tokenRequests.find((r) => r.grant_type === "authorization_code" && r.code?.startsWith("code-"));
     expect(exchange).toMatchObject({ resource: fake.origin, scope: "openid email offline_access mcp:tools" });
     expect(Buffer.from(exchange?.code_verifier ?? "", "base64url")).toHaveLength(32);
-    expect(fake.routeCalls).toEqual(["Bearer at-2"]);
+    expect(fake.routeCalls).toEqual(["Bearer at-2", "Bearer at-2"]);
 
     const token = await readTokenFile(org.tokenFile);
     expect(token).toMatchObject({
@@ -166,7 +182,7 @@ describe("login", () => {
       issuer: fake.origin,
       token_endpoint: `${fake.origin}/token`,
       revocation_endpoint: `${fake.origin}/revoke`,
-      route_defaults: { default_provider: "clef", default_model: "clef-2" },
+      route_defaults: { default_provider: "clef", default_model: "clef-2", extract_model: "@cf/cloudflare/clairic" },
     });
     expect(Math.abs((token?.expires_at ?? 0) - (nowSec() + 3600))).toBeLessThanOrEqual(2);
 
@@ -176,11 +192,34 @@ describe("login", () => {
     expect(await readdir(tokenDir)).toEqual(["token.json"]);
   });
 
-  test("rejects a callback whose state does not match", async () => {
+  test("answers 400 to a callback with the wrong state and keeps waiting for the real one", async () => {
+    const { org } = await setup();
+    const forged: number[] = [];
+    const result = await login(org, {
+      ...quiet,
+      openBrowser: async (url) => {
+        const response = await fetch(url, { redirect: "manual" });
+        const real = new URL(response.headers.get("location") ?? "");
+        const wrong = new URL(real);
+        wrong.searchParams.set("state", "forged");
+        forged.push((await fetch(wrong)).status);
+        const missing = new URL(real);
+        missing.searchParams.delete("state");
+        forged.push((await fetch(missing)).status);
+        expect((await fetch(real)).status).toBe(200);
+      },
+    });
+    expect(forged).toEqual([400, 400]);
+    expect(result.hasRefreshToken).toBe(true);
+    expect((await readTokenFile(org.tokenFile))?.access_token).toBe("at-2");
+  });
+
+  test("a wrong-state callback alone does not complete the login (it times out)", async () => {
     const { org } = await setup();
     const error = await rejection(
       login(org, {
         ...quiet,
+        callbackTimeoutMs: 300,
         openBrowser: async (url) => {
           const response = await fetch(url, { redirect: "manual" });
           const callback = new URL(response.headers.get("location") ?? "");
@@ -189,8 +228,37 @@ describe("login", () => {
         },
       }),
     );
-    expect(error.message).toContain("state did not match");
+    expect(error.category).toBe("deadline");
     expect(await readTokenFile(org.tokenFile)).toBeUndefined();
+  });
+
+  test("a malformed request target gets 400 and does not break the listener", async () => {
+    const { org } = await setup();
+    const statuses: string[] = [];
+    const result = await login(org, {
+      ...quiet,
+      openBrowser: async (url) => {
+        const response = await fetch(url, { redirect: "manual" });
+        const real = new URL(response.headers.get("location") ?? "");
+        statuses.push(await rawRequest(Number(real.port), "GET http://[ HTTP/1.1\r\nHost: x\r\n\r\n"));
+        expect((await fetch(real)).status).toBe(200);
+      },
+    });
+    expect(statuses[0]).toMatch(/^HTTP\/1\.1 400/);
+    expect(result.hasRefreshToken).toBe(true);
+  });
+
+  test("a failed route-defaults lookup warns with the status only, never the body", async () => {
+    const { org } = await setup();
+    const messages: string[] = [];
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input).includes("/v2/route")) return new Response("CANARY-ROUTE-BODY", { status: 502 });
+      return fetch(input, init);
+    }) as typeof fetch;
+    const result = await login(org, { fetch: fetchImpl, stderr: (text) => messages.push(text), openBrowser: followingBrowser });
+    expect(result.routeDefaults).toBeNull();
+    expect(messages.join("")).toContain("HTTP 502");
+    expect(messages.join("")).not.toContain("CANARY");
   });
 
   test("times out when no callback arrives", async () => {
@@ -331,6 +399,26 @@ describe("getAccessToken", () => {
     expect(await readdir(join(org.tokenFile, ".."))).toEqual(["token.json"]);
   }, 20_000);
 
+  test("a token issued for another resource is never sent or refreshed", async () => {
+    const { fake, org } = await setup();
+    for (const expires of [nowSec() + 3600, nowSec() - 10]) {
+      await writeTokenFile(org.tokenFile, seededToken(fake, { resource: "https://other.example", expires_at: expires }));
+      const error = await rejection(getAccessToken(org));
+      expect(error.category).toBe("policy");
+      expect(error.message).toBe(AUTH_REQUIRED);
+      const reactive = await rejection(getAccessToken(org, { rejectedAccessToken: "at-seed" }));
+      expect(reactive.message).toBe(AUTH_REQUIRED);
+    }
+    expect(fake.tokenRequests).toHaveLength(0);
+  });
+
+  test("the resource comparison ignores a trailing slash, as discovery does", async () => {
+    const { fake, org } = await setup();
+    await writeTokenFile(org.tokenFile, seededToken(fake, { resource: `${fake.origin}/` }));
+    expect(await getAccessToken(org)).toBe("at-seed");
+    expect(await getAccessToken({ ...org, url: `${fake.origin}/` })).toBe("at-seed");
+  });
+
   test("missing token file is a policy error", async () => {
     const { org } = await setup();
     const error = await rejection(getAccessToken(org));
@@ -408,6 +496,53 @@ describe("refresh lock", () => {
     expect(fake.refreshCalls).toBe(0);
     // The foreign lock is left alone.
     expect(JSON.parse(await readFile(`${org.tokenFile}.lock`, "utf8")).pid).toBe(process.pid);
+  });
+
+  test("stale dead-pid lock with 16 contending processes: exactly one refresh, every iteration", async () => {
+    const worker = join(import.meta.dir, "fixtures", "auth", "worker.ts");
+    for (let iteration = 0; iteration < 10; iteration += 1) {
+      const { fake, org } = await setup({ refreshDelayMs: 50 });
+      await writeTokenFile(org.tokenFile, seededToken(fake, { expires_at: nowSec() - 10 }));
+      await writeLock(`${org.tokenFile}.lock`, await deadPid(), 6_000);
+      const children = Array.from({ length: 16 }, () =>
+        Bun.spawn([process.execPath, worker, org.url, org.tokenFile], { stdout: "pipe", stderr: "pipe" }),
+      );
+      const results = await Promise.all(
+        children.map(async (child) => {
+          const [out, err, code] = await Promise.all([
+            new Response(child.stdout).text(),
+            new Response(child.stderr).text(),
+            child.exited,
+          ]);
+          return { out, err, code };
+        }),
+      );
+      for (const result of results) expect(result).toMatchObject({ code: 0, out: "at-1", err: "" });
+      expect(fake.refreshCalls).toBe(1);
+      expect(await readdir(join(org.tokenFile, ".."))).toEqual(["token.json"]);
+    }
+  }, 60_000);
+
+  test("a breaker lock left by a dead process is broken by age", async () => {
+    const { fake, org } = await setup();
+    await writeTokenFile(org.tokenFile, seededToken(fake, { expires_at: nowSec() - 1 }));
+    await writeLock(`${org.tokenFile}.lock`, await deadPid(), 6_000);
+    await writeLock(`${org.tokenFile}.lock.break`, await deadPid(), 3_000);
+    const started = Date.now();
+    expect(await getAccessToken(org)).toBe("at-1");
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(await readdir(join(org.tokenFile, ".."))).toEqual(["token.json"]);
+  });
+
+  test("release never removes a lock that is no longer ours", async () => {
+    const { org } = await setup();
+    const path = `${org.tokenFile}.lock`;
+    const held = await acquireLock(path);
+    // Another waiter broke our lock as stale and a third process took it.
+    const foreign = JSON.stringify({ pid: process.pid, created_at_ms: Date.now(), nonce: "someone-else" });
+    await writeFile(path, foreign, { mode: 0o600 });
+    await held.release();
+    expect(await readFile(path, "utf8")).toBe(foreign);
   });
 
   test("lock file is 0600 and carries pid and created_at_ms", async () => {

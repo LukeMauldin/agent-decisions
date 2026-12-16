@@ -98,6 +98,28 @@ describe("fileRecorder", () => {
   });
 });
 
+describe("fileRecorder path safety", () => {
+  test("refuses organization names that are not valid org names, writing nothing", async () => {
+    const state = join(dir, "state");
+    const recorder = fileRecorder(state);
+    for (const org of ["../escape", "/abs", "a/b", "..", "Upper", ""]) {
+      await expect(recorder.log(entry(org))).rejects.toThrow("not a valid organization name");
+      await expect(recorder.feedback({ ts: "2026-10-08T12:00:00.000Z", org, decision_id: "x", expected: "proceed" })).rejects.toThrow();
+      await expect(recorder.capture(org, {}, new Date())).rejects.toThrow();
+    }
+    expect(readdirSync(dir)).toEqual([]);
+  });
+
+  test("pruning follows the local clock, never an entry's timestamp", async () => {
+    const org = join(dir, "acme");
+    mkdirSync(org, { recursive: true, mode: 0o700 });
+    const rotated = join(org, "decisions-20261201T000000Z.jsonl");
+    writeFileSync(rotated, "x");
+    await fileRecorder(dir, { now: () => new Date("2026-12-16T00:00:00Z") }).log(entry("acme", "2999-01-01T00:00:00.000Z"));
+    expect(readdirSync(org).sort()).toEqual(["decisions-20261201T000000Z.jsonl", "decisions.jsonl"]);
+  });
+});
+
 describe("orgsForDecision", () => {
   test("finds the organization in current and rotated logs, ignoring unrouted calls", async () => {
     const recorder = fileRecorder(dir);

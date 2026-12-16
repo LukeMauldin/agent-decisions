@@ -1,7 +1,7 @@
 import { postJson } from "../http.ts";
 import type { NativeRequest, ProviderAnswer, Question } from "../types.ts";
 import type { ProviderLimits } from "../validate.ts";
-import { asNumber, asOptionalNumber, asString, bad, isRecord, parseUsage } from "./parse.ts";
+import { asNumber, asOptionalNumber, asString, bad, isRecord, parseUpstream, parseUsage } from "./parse.ts";
 import type { Provider, ProviderCallContext, ProviderResult } from "./types.ts";
 
 export const OPENAI_URL = "https://api.openai.com/v1/decisions";
@@ -107,7 +107,8 @@ export function parseOpenAiAnswers(value: unknown): Record<string, ProviderAnswe
         };
         break;
       default:
-        throw bad(`${where}.type ${JSON.stringify(raw.type)} is not a known answer type`);
+        // The upstream value is not repeated: provider bodies are untrusted and may echo request text.
+        throw bad(`${where}.type is not a known answer type`);
     }
   });
   return answers;
@@ -147,7 +148,7 @@ export class OpenAiProvider implements Provider {
     });
     if (!isRecord(response.body)) throw bad("Decisions response must be a JSON object");
     return {
-      answers: parseOpenAiAnswers(response.body.answers),
+      answers: parseUpstream(this.redactErrorBody, () => parseOpenAiAnswers((response.body as Record<string, unknown>).answers)),
       model: typeof response.body.model === "string" ? response.body.model : context.model,
       usage: parseUsage(response.body.usage),
     };

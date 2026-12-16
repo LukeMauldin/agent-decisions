@@ -162,6 +162,15 @@ export function parseRemoteUrl(where: string, value: unknown): string {
   return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
 }
 
+/** `token_file` must be absolute or `~/`-relative: a relative path would follow the working directory. */
+function tokenFilePath(where: string, value: unknown): string {
+  const path = text(where, value);
+  if (!path.startsWith("/") && !path.startsWith("~/")) {
+    throw configError(`${where} must be an absolute path or start with ~/`);
+  }
+  return path;
+}
+
 const LOCAL_ONLY_KEYS = ["provider", "model", "key_file", "account_id", "paid_tier", "default_provider", "providers", "shadow_providers"];
 
 function parseRemoteOrg(name: string, where: string, raw: Record<string, unknown>): RemoteOrgConfig {
@@ -174,7 +183,7 @@ function parseRemoteOrg(name: string, where: string, raw: Record<string, unknown
     name,
     mode: "remote",
     url: parseRemoteUrl(`${where}.url`, raw.url),
-    tokenFile: expandHome(raw.token_file === undefined ? defaultTokenFile(name) : text(`${where}.token_file`, raw.token_file)),
+    tokenFile: expandHome(raw.token_file === undefined ? defaultTokenFile(name) : tokenFilePath(`${where}.token_file`, raw.token_file)),
     paths: textList(`${where}.paths`, raw.paths).map((path) => expandHome(path)),
   };
 }

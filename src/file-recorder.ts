@@ -1,6 +1,7 @@
 import { appendFile, chmod, mkdir, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { DecideError } from "./errors.ts";
 import { sha256Hex, type LogEntry, type Recorder } from "./log.ts";
 
 /** Log rotation size and retention defaults. */
@@ -77,9 +78,23 @@ export async function pruneOld(dir: string, now: Date): Promise<void> {
   }
 }
 
+/** Organization names that may become a state directory (config.ts ORG_NAME). */
+const SAFE_ORG = /^[a-z][a-z0-9_-]*$/;
+
+export type FileRecorderOptions = {
+  /** Local wall clock for log pruning (tests). Never taken from an entry. */
+  readonly now?: () => Date;
+};
+
 /** File-backed recorder: one directory per company. */
-export function fileRecorder(stateDir: string): Recorder {
-  const dirFor = (org: string | null): string => join(stateDir, org ?? UNROUTED);
+export function fileRecorder(stateDir: string, options: FileRecorderOptions = {}): Recorder {
+  const localNow = options.now ?? (() => new Date());
+  const dirFor = (org: string | null): string => {
+    if (org === null) return join(stateDir, UNROUTED);
+    // Defense in depth: an entry's org must never name a path outside stateDir.
+    if (!SAFE_ORG.test(org)) throw new DecideError("internal", `refusing to record for organization ${JSON.stringify(org)}: not a valid organization name`);
+    return join(stateDir, org);
+  };
   return {
     async lookupDecision(decisionId) {
       const found: LogEntry[] = [];
@@ -98,24 +113,27 @@ export function fileRecorder(stateDir: string): Recorder {
       return found;
     },
     async questionFeedback(entry) {
+      const dir = dirFor(entry.org);
       await ensurePrivateDir(stateDir);
-      await ensurePrivateDir(dirFor(entry.org));
-      await appendFile(join(dirFor(entry.org), "question-feedback.jsonl"), `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+      await ensurePrivateDir(dir);
+      await appendFile(join(dir, "question-feedback.jsonl"), `${JSON.stringify(entry)}\n`, { mode: 0o600 });
     },
     async log(entry) {
       const dir = dirFor(entry.org);
       await ensurePrivateDir(stateDir);
       await ensurePrivateDir(dir);
       const line = `${JSON.stringify(entry)}\n`;
-      const now = new Date(entry.ts);
-      await rotateIfNeeded(dir, Buffer.byteLength(line), now);
+      // The rotated file name follows the entry; pruning always uses the local clock.
+      const entryTime = new Date(entry.ts);
+      await rotateIfNeeded(dir, Buffer.byteLength(line), Number.isFinite(entryTime.getTime()) ? entryTime : localNow());
       await appendFile(join(dir, LOG_FILE), line, { mode: 0o600 });
-      await pruneOld(dir, now);
+      await pruneOld(dir, localNow());
     },
     async feedback(entry) {
+      const dir = dirFor(entry.org);
       await ensurePrivateDir(stateDir);
-      await ensurePrivateDir(dirFor(entry.org));
-      await appendFile(join(dirFor(entry.org), "feedback.jsonl"), `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+      await ensurePrivateDir(dir);
+      await appendFile(join(dir, "feedback.jsonl"), `${JSON.stringify(entry)}\n`, { mode: 0o600 });
     },
     async orgsForDecision(decisionId) {
       const needle = `"decision_id":${JSON.stringify(decisionId)}`;
@@ -135,9 +153,10 @@ export function fileRecorder(stateDir: string): Recorder {
       return orgs;
     },
     async capture(org, payload, now) {
-      const dir = join(dirFor(org), "captures");
+      const orgDir = dirFor(org);
+      const dir = join(orgDir, "captures");
       await ensurePrivateDir(stateDir);
-      await ensurePrivateDir(dirFor(org));
+      await ensurePrivateDir(orgDir);
       await ensurePrivateDir(dir);
       const text = `${JSON.stringify(payload, null, 2)}\n`;
       const path = join(dir, `${stamp(now)}-${sha256Hex(text).slice(0, 12)}.json`);
